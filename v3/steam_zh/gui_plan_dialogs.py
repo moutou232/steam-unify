@@ -7,6 +7,7 @@ from tkinter import ttk
 
 from . import ui_widgets
 from . import ui_theme as T
+from .dpi import px
 from .ui_components import MotionButton, ToggleSwitch
 
 BG = ui_widgets.BG
@@ -25,26 +26,26 @@ class PlanImportDialog(tk.Toplevel):
         self.on_confirm = on_confirm
         self.title("导入分类方案")
         self.configure(bg=BG)
-        self.geometry("760x560")
-        self.minsize(680, 480)
+        self.geometry(f"{px(760)}x{px(560)}")
+        self.minsize(px(680), px(480))
         self.transient(app.root)
         self.grab_set()
         head = tk.Frame(self, bg=PANEL)
         head.pack(fill="x")
         tk.Label(head, text=f"分类方案：{preview.plan.name}", bg=PANEL, fg="#ffffff",
-                 font=("Microsoft YaHei UI", 13, "bold"), anchor="w").pack(fill="x", padx=14, pady=10)
+                 font=("Microsoft YaHei UI", 13, "bold"), anchor="w").pack(fill="x", padx=px(14), pady=px(10))
         summary = (
             f"匹配游戏 {preview.matched_games} · 未匹配 {preview.unmatched_games} · "
             f"同名冲突 {preview.conflicts} · 本地库 {preview.local_only}"
         )
-        tk.Label(self, text=summary, bg=BG, fg=MUTED, anchor="w").pack(fill="x", padx=14, pady=(8, 2))
+        tk.Label(self, text=summary, bg=BG, fg=MUTED, anchor="w").pack(fill="x", padx=px(14), pady=(px(8), px(2)))
         tk.Label(self, text="双击集合可切换：合并 / 替换 / 跳过；同名集合默认合并。",
-                 bg=BG, fg=MUTED, anchor="w").pack(fill="x", padx=14, pady=(0, 6))
+                 bg=BG, fg=MUTED, anchor="w").pack(fill="x", padx=px(14), pady=(px(0), px(6)))
         body = tk.Frame(self, bg=BG)
-        body.pack(fill="both", expand=True, padx=14, pady=4)
+        body.pack(fill="both", expand=True, padx=px(14), pady=px(4))
         style = ttk.Style(self)
         style.configure("Plan.Treeview", background=T.SURFACE, fieldbackground=T.SURFACE,
-                        foreground=T.TEXT, rowheight=32, borderwidth=0)
+                        foreground=T.TEXT, rowheight=px(32), borderwidth=0)
         style.configure("Plan.Treeview.Heading", background=T.SURFACE_2,
                         foreground=T.TEXT, relief="flat", borderwidth=0)
         style.map("Plan.Treeview",
@@ -59,8 +60,8 @@ class PlanImportDialog(tk.Toplevel):
         self.tree.heading("local", text="匹配")
         self.tree.heading("missing", text="未匹配")
         self.tree.heading("action", text="操作")
-        self.tree.column("#0", width=320)
-        self.tree.column("local", width=100, anchor="center")
+        self.tree.column("#0", width=px(320))
+        self.tree.column("local", width=px(100), anchor="center")
         self.tree.column("missing", width=100, anchor="center")
         self.tree.column("action", width=100, anchor="center")
         self.tree.pack(side="left", fill="both", expand=True)
@@ -70,18 +71,18 @@ class PlanImportDialog(tk.Toplevel):
         self.tree.bind("<Double-1>", self._cycle)
         self._render()
         actions = tk.Frame(self, bg=BG)
-        actions.pack(fill="x", padx=14, pady=4)
-        ttk.Button(actions, text="全部合并", command=lambda: self._all("merge")).pack(side="left", padx=3)
-        ttk.Button(actions, text="全部替换", command=lambda: self._all("replace")).pack(side="left", padx=3)
-        ttk.Button(actions, text="全部跳过", command=lambda: self._all("skip")).pack(side="left", padx=3)
+        actions.pack(fill="x", padx=px(14), pady=px(4))
+        ttk.Button(actions, text="全部合并", command=lambda: self._all("merge")).pack(side="left", padx=px(3))
+        ttk.Button(actions, text="全部替换", command=lambda: self._all("replace")).pack(side="left", padx=px(3))
+        ttk.Button(actions, text="全部跳过", command=lambda: self._all("skip")).pack(side="left", padx=px(3))
         self.restart_var = tk.BooleanVar(value=True)
-        ToggleSwitch(actions, self.restart_var).pack(side="right", padx=(6, 4))
+        ToggleSwitch(actions, self.restart_var).pack(side="right", padx=(px(6), px(4)))
         tk.Label(actions, text="应用后重启 Steam", bg=BG, fg=FG).pack(side="right")
         bottom = tk.Frame(self, bg=BG)
-        bottom.pack(fill="x", padx=14, pady=(4, 12))
-        ttk.Button(bottom, text="取消", command=self.destroy).pack(side="right", padx=4)
+        bottom.pack(fill="x", padx=px(14), pady=(px(4), px(12)))
+        ttk.Button(bottom, text="取消", command=self.destroy).pack(side="right", padx=px(4))
         ttk.Button(bottom, text="应用方案到 Steam", style="Accent.TButton",
-                   command=self._confirm).pack(side="right", padx=4)
+                   command=self._confirm).pack(side="right", padx=px(4))
 
     def _render(self):
         self.tree.delete(*self.tree.get_children())

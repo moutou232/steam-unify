@@ -6,12 +6,13 @@ import tkinter as tk
 import tkinter.font as tkfont
 
 from . import ui_theme as T
+from .dpi import px
 
 
 class SidebarList(tk.Canvas):
     def __init__(self, parent, command=None):
         super().__init__(parent, bg=T.SURFACE, highlightthickness=0, bd=0,
-                         width=190)
+                         width=px(190))
         self._rows: list[dict] = []
         self._selected: str | None = None
         self._command = command
@@ -79,26 +80,27 @@ class SidebarList(tk.Canvas):
         self.yview_scroll(int(-event.delta / 120), "units")
 
     def _row_at(self, y):
-        idx = int(y // 31)
+        idx = int(y // px(31))
         return self._rows[idx] if 0 <= idx < len(self._rows) else None
 
     def _draw(self):
         tk.Canvas.delete(self, "all")
         w = max(20, self.winfo_width())
         for idx, row in enumerate(self._rows):
-            y = idx * 31
+            y = idx * px(31)
             if "section" in row["tags"]:
-                self.create_text(12, y + 15, text=row["text"], anchor="w",
+                self.create_text(px(12), y + px(15), text=row["text"], anchor="w",
                                  fill=T.DIM, font=(T.FONT, 8, "bold"))
                 continue
             selected = row["iid"] == self._selected
             hover = row["iid"] == self._hover
             if selected or hover:
                 fill = T.SELECTION if selected else T.SURFACE_3
-                self._round(3, y + 3, w - 4, y + 29, 8, fill, "")
+                self._round(px(3), y + px(3), w - px(4), y + px(29), px(8), fill, "")
                 if selected:
-                    self.create_rectangle(4, y + 9, 6, y + 23, fill=T.ACCENT, outline="")
-            self.create_text(13, y + 16, text=row["text"], anchor="w",
+                    self.create_rectangle(px(4), y + px(9), px(6), y + px(23),
+                                          fill=T.ACCENT, outline="")
+            self.create_text(px(13), y + px(16), text=row["text"], anchor="w",
                              fill="#ffffff" if selected else T.TEXT,
                              font=(T.FONT, 9))
 

@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from . import ui_theme as _theme
+from .dpi import px
 BG = _theme.BG
 PANEL = _theme.SURFACE
 PANEL2 = _theme.SURFACE_2
@@ -57,30 +58,30 @@ CATEGORY_COLORS: dict[str, str] = {
 }
 
 COLUMNS: list[tuple[str, str, int, str]] = [
-    ("check", "", 28, "center"),
-    ("game", "游戏名 / 原名", 290, "w"),
-    ("categories", "收藏集", 225, "w"),
-    ("status", "状态", 64, "center"),
+    ("check", "", px(28), "center"),
+    ("game", "游戏名 / 原名", px(290), "w"),
+    ("categories", "收藏集", px(225), "w"),
+    ("status", "状态", px(64), "center"),
 ]
 
 COLUMN_PROFILES: dict[str, list[tuple[str, str, int, str]]] = {
     "names": [
-        ("check", "", 28, "center"),
-        ("game", "游戏名 / 原名", 520, "w"),
-        ("status", "状态", 72, "center"),
+        ("check", "", px(28), "center"),
+        ("game", "游戏名 / 原名", px(520), "w"),
+        ("status", "状态", px(72), "center"),
     ],
     "categories": [
-        ("check", "", 28, "center"),
-        ("game", "游戏名 / 原名", 300, "w"),
-        ("categories", "收藏集", 300, "w"),
-        ("status", "状态", 72, "center"),
+        ("check", "", px(28), "center"),
+        ("game", "游戏名 / 原名", px(300), "w"),
+        ("categories", "收藏集", px(300), "w"),
+        ("status", "状态", px(72), "center"),
     ],
     "both": COLUMNS,
 }
 
-ROW_H = 44
-HEADER_H = 38
-PILL_H = 20
+ROW_H = px(44)
+HEADER_H = px(38)
+PILL_H = px(20)
 
 
 def _round_rect(canvas: tk.Canvas, x1: float, y1: float, x2: float, y2: float,
@@ -426,16 +427,16 @@ class TagTable(tk.Frame):
 
     def _pill(self, x: float, y: float, category: str, max_right: float) -> float:
         color = CATEGORY_COLORS.get(category, "#7d8a96")
-        text = self._fit(category, max(30, max_right - x - 18), self.small_font)
-        width = self.small_font.measure(text) + 16
+        text = self._fit(category, max(px(30), max_right - x - px(18)), self.small_font)
+        width = self.small_font.measure(text) + px(16)
         if x + width > max_right:
             return x
-        _round_rect(self.canvas, x, y, x + width, y + PILL_H, 8, fill=color, outline="")
+        _round_rect(self.canvas, x, y, x + width, y + PILL_H, px(8), fill=color, outline="")
         self.canvas.create_text(
             x + width / 2, y + PILL_H / 2, text=text, fill="#10161d",
             font=self.small_font, anchor="center",
         )
-        return x + width + 5
+        return x + width + px(5)
 
     def render(self) -> None:
         self._render_after = None
@@ -447,7 +448,7 @@ class TagTable(tk.Frame):
         width = self.total_width
         if not self.rows:
             c.create_text(
-                14, 24, text="没有符合条件的游戏", fill=MUTED,
+                px(14), px(24), text="没有符合条件的游戏", fill=MUTED,
                 font=self.body_font, anchor="nw",
             )
             return
@@ -472,61 +473,61 @@ class TagTable(tk.Frame):
                 else:
                     self._new_rows.pop(row.appid, None)
             c.create_rectangle(0, y, width, y + ROW_H, fill=PANEL, outline="")
-            _round_rect(c, 3, y + 2, width - 3, y + ROW_H - 2, 8,
+            _round_rect(c, px(3), y + px(2), width - px(3), y + ROW_H - px(2), px(8),
                         fill=bg, outline="#263849")
             if row.appid in self.selected:
-                c.create_rectangle(4, y + 8, 6, y + ROW_H - 8, fill=ACCENT, outline="")
+                c.create_rectangle(px(4), y + px(8), px(6), y + ROW_H - px(8), fill=ACCENT, outline="")
 
             # checkbox
-            cx, cy = 12, y + 12
-            c.create_rectangle(cx, cy, cx + 17, cy + 17, outline="#5f7a90", fill="")
+            cx, cy = px(12), y + px(12)
+            c.create_rectangle(cx, cy, cx + px(17), cy + px(17), outline="#5f7a90", fill="")
             if row.appid in self.checked:
-                c.create_line(cx + 4, cy + 9, cx + 8, cy + 13, cx + 14, cy + 4,
-                              fill=ACCENT, width=2)
+                c.create_line(cx + px(4), cy + px(9), cx + px(8), cy + px(13),
+                              cx + px(14), cy + px(4), fill=ACCENT, width=px(2))
             if row.installed:
-                c.create_oval(cx + 20, cy + 6, cx + 26, cy + 12,
+                c.create_oval(cx + px(20), cy + px(6), cx + px(26), cy + px(12),
                               fill="#8fbf7f", outline="")
 
             # game name (Chinese on top, original underneath)
             x1, x2 = self.x_offsets["game"]
-            game_width = x2 - x1 - 16
+            game_width = x2 - x1 - px(16)
             c.create_text(
-                x1 + 8, y + 13,
+                x1 + px(8), y + px(13),
                 text=self._fit(row.zh or row.orig or "（空）", game_width, self.body_font),
                 fill=FG if row.zh else MUTED, font=self.body_font, anchor="w",
             )
             if row.orig and row.zh:
                 c.create_text(
-                    x1 + 8, y + 30,
+                    x1 + px(8), y + px(30),
                     text=self._fit(row.orig, game_width, self.small_font),
                     fill=MUTED, font=self.small_font, anchor="w",
                 )
             # category pills
             if "categories" in self.x_offsets:
                 x1, x2 = self.x_offsets["categories"]
-                px = x1 + 8
-                max_right = x2 - 10
+                pill_x = x1 + px(8)
+                max_right = x2 - px(10)
                 cats = row.categories[:3]
                 if not cats:
-                    self._pill(px, y + 12, "未分类", max_right)
+                    self._pill(pill_x, y + px(12), "未分类", max_right)
                 else:
                     for cat in cats:
-                        nx = self._pill(px, y + 12, cat, max_right)
-                        if nx == px:
+                        nx = self._pill(pill_x, y + px(12), cat, max_right)
+                        if nx == pill_x:
                             break
-                        px = nx
+                        pill_x = nx
             x1, x2 = self.x_offsets["status"]
             color = self._status_color(row.status)
             if row.status in ("可应用", "待翻译"):
                 radius = 3.0 + 0.8 * (1 + math.sin(self._pulse_phase)) / 2
             else:
                 radius = 3.0
-            c.create_oval(x1 + 13 - radius, y + ROW_H / 2 - radius,
-                          x1 + 13 + radius, y + ROW_H / 2 + radius,
+            c.create_oval(x1 + px(13) - radius, y + ROW_H / 2 - radius,
+                          x1 + px(13) + radius, y + ROW_H / 2 + radius,
                           fill=color, outline="")
             c.create_text(
-                (x1 + x2) / 2 + 4, y + ROW_H / 2,
-                text=self._fit(row.status, x2 - x1 - 20, self.small_font),
+                (x1 + x2) / 2 + px(4), y + ROW_H / 2,
+                text=self._fit(row.status, x2 - x1 - px(20), self.small_font),
                 fill=color, font=self.small_font, anchor="center",
             )
             c.create_line(0, y + ROW_H, self.total_width, y + ROW_H, fill="#1b2531")
@@ -558,9 +559,10 @@ class TagTable(tk.Frame):
         h.delete("all")
         h.create_rectangle(0, 0, self.total_width, HEADER_H, fill=HEADER, outline="")
         # select all checkbox
-        h.create_rectangle(12, 11, 29, 28, outline="#5f7a90", fill="")
+        h.create_rectangle(px(12), px(11), px(29), px(28), outline="#5f7a90", fill="")
         if self.rows and {r.appid for r in self.rows} <= self.checked:
-            h.create_line(16, 20, 20, 24, 26, 15, fill=ACCENT, width=2)
+            h.create_line(px(16), px(20), px(20), px(24), px(26), px(15),
+                          fill=ACCENT, width=px(2))
         for key, title, width, _anchor in self.columns:
             x1, x2 = self.x_offsets[key]
             if key == "check":
@@ -569,10 +571,11 @@ class TagTable(tk.Frame):
             if key == self.sort_key:
                 arrow = " ▼" if self.sort_desc else " ▲"
             h.create_text(
-                x1 + 8, HEADER_H / 2, text=title + arrow,
+                x1 + px(8), HEADER_H / 2, text=title + arrow,
                 fill="#c7d5e0", font=self.header_font, anchor="w",
             )
-        h.create_line(0, HEADER_H - 1, self.total_width, HEADER_H - 1, fill="#2a3b4d")
+        h.create_line(0, HEADER_H - px(1), self.total_width, HEADER_H - px(1),
+                      fill="#2a3b4d")
 
     @staticmethod
     def _status_color(status: str) -> str:
