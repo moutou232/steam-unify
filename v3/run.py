@@ -147,6 +147,11 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_guard_repair(restart=bool(args.restart), lock=bool(args.lock))
     if args.report:
         return cmd_report(args.report)
+    from steam_zh import dpi
+
+    # Declare DPI awareness before Tk creates its first window, otherwise
+    # Windows stretches a 96-dpi bitmap and every glyph looks blurry.
+    dpi.init()
     from steam_zh.gui import main as gui_main
 
     gui_main()

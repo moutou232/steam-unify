@@ -15,7 +15,7 @@ DATA_DIR = paths.data_dir()
 STATE_PATH = DATA_DIR / "state.json"
 SETTINGS_PATH = DATA_DIR / "settings.json"
 
-APP_VERSION = "3.1.4"
+APP_VERSION = "3.1.5"
 
 # Bumped whenever a settings default changes in a way that must reach existing
 # installs once.  Users who toggle the value afterwards keep their choice.

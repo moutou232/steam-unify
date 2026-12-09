@@ -6,6 +6,7 @@ import tkinter as tk
 import tkinter.font as tkfont
 
 from . import ui_theme as T
+from .dpi import px
 
 
 def card(parent, *, padding: int = T.SPACE_4, bg: str = T.SURFACE):
@@ -37,10 +38,10 @@ class Toast(tk.Toplevel):
                          highlightbackground=T.BORDER_2)
         frame.pack(fill="both", expand=True)
         tk.Label(frame, text=mark, bg=T.SURFACE_2, fg=color,
-                 font=(T.FONT, 12, "bold")).pack(side="left", padx=(12, 6), pady=10)
+                 font=(T.FONT, 12, "bold")).pack(side="left", padx=(px(12), px(6)), pady=px(10))
         tk.Label(frame, text=text, bg=T.SURFACE_2, fg=T.TEXT,
-                 font=(T.FONT, 9), wraplength=360, justify="left").pack(
-            side="left", padx=(0, 14), pady=10)
+                 font=(T.FONT, 9), wraplength=px(360), justify="left").pack(
+            side="left", padx=(px(0), px(14)), pady=px(10))
         self.update_idletasks()
         width = max(240, self.winfo_reqwidth())
         height = max(40, self.winfo_reqheight())
@@ -76,10 +77,10 @@ class MotionButton(tk.Canvas):
     }
 
     def __init__(self, parent, text: str, command=None, kind: str = "secondary",
-                 width: int | None = None, height: int = 34):
+                 width: int | None = None, height: int = px(34)):
         self._font = tkfont.Font(family=T.FONT, size=9)
         if width is None:
-            width = self._font.measure(text) + 28
+            width = self._font.measure(text) + px(28)
         super().__init__(parent, width=width, height=height, bg=parent.cget("bg"),
                          highlightthickness=0, bd=0, cursor="hand2", takefocus=True)
         self._focus = False
@@ -223,18 +224,18 @@ class MotionButton(tk.Canvas):
             color = "#151d27"
             edge = color
             fg = T.DIM
-        self._round(1, 2 if self._pressed else 1, self._width - 1,
-                    self._height - 2 if self._pressed else self._height - 1,
-                    8, color, edge)
+        self._round(px(1), px(2) if self._pressed else px(1), self._width - px(1),
+                    self._height - px(2) if self._pressed else self._height - px(1),
+                    px(8), color, edge)
         if self._active > 0:
             line = _lerp(color, "#a8ddff", max(0.0, min(1.0, self._active)))
-            self.create_line(10, self._height - 3, self._width - 10,
-                             self._height - 3, fill=line, width=2)
-        self.create_text(self._width / 2, self._height / 2 + (1 if self._pressed else 0),
+            self.create_line(px(10), self._height - px(3), self._width - px(10),
+                             self._height - px(3), fill=line, width=px(2))
+        self.create_text(self._width / 2, self._height / 2 + (px(1) if self._pressed else 0),
                          text=self._text, fill=fg,
                          font=(T.FONT, 9, "bold" if self._kind == "primary" or self._active > 0.5 else "normal"))
         if self._focus:
-            self._round(0, 0, self._width, self._height, 9, "", T.ACCENT)
+            self._round(0, 0, self._width, self._height, px(9), "", T.ACCENT)
 
     def _round(self, x1, y1, x2, y2, r, fill, outline):
         points = [
@@ -248,7 +249,7 @@ class MotionButton(tk.Canvas):
 class RoundedSurface(tk.Frame):
     """A rounded card that hosts a normal Frame as its content."""
 
-    def __init__(self, parent, *, radius: int = 14, padding: int = 12,
+    def __init__(self, parent, *, radius: int = px(14), padding: int = px(12),
                  bg: str = T.SURFACE, border: str = T.BORDER,
                  width: int | None = None, height: int | None = None):
         outer_bg = T.BG
@@ -266,7 +267,7 @@ class RoundedSurface(tk.Frame):
         self.canvas.bind("<Configure>", self._redraw)
         self.inner.bind("<Configure>", lambda _e: self._redraw())
 
-    def fit_content(self, min_width: int = 520, min_height: int = 360) -> tuple[int, int]:
+    def fit_content(self, min_width: int = px(520), min_height: int = px(360)) -> tuple[int, int]:
         """Size a standalone dialog card from its embedded content."""
         self.inner.update_idletasks()
         w = max(min_width, self.inner.winfo_reqwidth() + 2 * self._padding + 4)
@@ -303,7 +304,7 @@ class RoundedSurface(tk.Frame):
 class RoundedField(RoundedSurface):
     """Fixed-size rounded shell for Entry/Combobox-like widgets."""
 
-    def __init__(self, parent, *, width=180, height=32, radius=8, padding=2,
+    def __init__(self, parent, *, width=px(180), height=px(32), radius=px(8), padding=px(2),
                  bg=T.SURFACE_2):
         super().__init__(parent, width=width, height=height, radius=radius,
                          padding=padding, bg=bg)
@@ -315,7 +316,7 @@ class RoundedField(RoundedSurface):
 class TabBar(tk.Canvas):
     """Three workspace tabs with one independent sliding capsule."""
 
-    def __init__(self, parent, items, command, height: int = 38):
+    def __init__(self, parent, items, command, height: int = px(38)):
         super().__init__(parent, height=height, bg=T.BG, highlightthickness=0, bd=0,
                          takefocus=True)
         self._focus = False
@@ -344,9 +345,9 @@ class TabBar(tk.Canvas):
         out = []
         x = 0
         for key, label in self.items:
-            w = self._font.measure(label) + 34
+            w = self._font.measure(label) + px(34)
             out.append((key, label, x, w))
-            x += w + 6
+            x += w + px(6)
         return out
 
     def _layout(self, _event=None):
@@ -421,11 +422,11 @@ class TabBar(tk.Canvas):
         self.create_rectangle(0, 0, self._tab_width, self.winfo_height(), fill=T.BG, outline="")
         # capsule first, labels above it
         if self._tab_w > 0:
-            self._round(self._x, 4, self._x + self._tab_w, 34, 9,
+            self._round(self._x, px(4), self._x + self._tab_w, px(34), px(9),
                         T.PRIMARY, T.ACCENT)
         if self._focus:
-            self._round(0, 0, sum(self._font.measure(l) + 40 for _, l in self.items),
-                        36, 9, "", T.ACCENT)
+            self._round(0, 0, sum(self._font.measure(l) + px(40) for _, l in self.items),
+                        px(36), px(9), "", T.ACCENT)
         for key, label, x, w in self._positions():
             if key == self._active:
                 color = _lerp(T.MUTED, "#ffffff", self._text_mix)
@@ -434,7 +435,7 @@ class TabBar(tk.Canvas):
             else:
                 color = T.MUTED
             active = key == self._active and self._text_mix > 0.5
-            self.create_text(x + w / 2, 19, text=label, fill=color,
+            self.create_text(x + w / 2, px(19), text=label, fill=color,
                              font=(T.FONT, 10, "bold" if active else "normal"))
 
     def _round(self, x1, y1, x2, y2, r, fill, outline):
@@ -449,7 +450,7 @@ class TabBar(tk.Canvas):
 class AnimatedPopup(tk.Toplevel):
     """Rounded, animated popup with exact row geometry and scrolling."""
 
-    def __init__(self, app, anchor, items, *, on_pick=None, width: int = 200):
+    def __init__(self, app, anchor, items, *, on_pick=None, width: int = px(200)):
         root = getattr(app, "root", app)
         old = getattr(root, "_dsh_active_popup", None)
         if old is not None:
@@ -720,8 +721,8 @@ class AnimatedSelect(tk.Canvas):
     """A rounded combobox replacement with an animated popup."""
 
     def __init__(self, parent, variable: tk.StringVar, values, command=None,
-                 width: int = 150):
-        super().__init__(parent, width=width, height=32, bg=T.BG,
+                 width: int = px(150)):
+        super().__init__(parent, width=width, height=px(32), bg=T.BG,
                          highlightthickness=0, bd=0, cursor="hand2")
         self.variable = variable
         self.values = list(values)
@@ -756,17 +757,17 @@ class AnimatedSelect(tk.Canvas):
     def _draw(self):
         self.delete("all")
         fill = T.SURFACE_3 if self._hover else T.SURFACE_2
-        self._round(1, 1, self._tab_w - 1, 31, 8, fill, T.BORDER_2)
-        self.create_text(10, 16, text=str(self.variable.get()), anchor="w",
+        self._round(px(1), px(1), self._tab_w - px(1), px(31), px(8), fill, T.BORDER_2)
+        self.create_text(px(10), px(16), text=str(self.variable.get()), anchor="w",
                          fill=T.TEXT, font=(T.FONT, 9))
-        self.create_text(self._tab_w - 13, 16, text="⌄", fill=T.MUTED,
+        self.create_text(self._tab_w - px(13), px(16), text="⌄", fill=T.MUTED,
                          font=(T.FONT, 11))
 
     def _open(self, _event=None):
         app = self._app
         items = [(v, v, None) for v in self.values]
         popup = AnimatedPopup(app, self, items, on_pick=self._pick,
-                              width=max(140, self._tab_w))
+                              width=max(px(140), self._tab_w))
         self._popup = popup
 
     def _pick(self, value):
@@ -786,8 +787,8 @@ class AnimatedSelect(tk.Canvas):
 class AnimatedMenuButton(tk.Canvas):
     """Rounded menu button with animated popup."""
 
-    def __init__(self, parent, text: str, items, width: int = 116):
-        super().__init__(parent, width=width, height=34, bg=T.BG,
+    def __init__(self, parent, text: str, items, width: int = px(116)):
+        super().__init__(parent, width=width, height=px(34), bg=T.BG,
                          highlightthickness=0, bd=0, cursor="hand2")
         self.text = text
         self.items = items
@@ -830,7 +831,7 @@ class ToggleSwitch(tk.Canvas):
     """Small animated on/off switch bound to a BooleanVar."""
 
     def __init__(self, parent, variable: tk.BooleanVar, command=None,
-                 width: int = 40, height: int = 22):
+                 width: int = px(40), height: int = px(22)):
         super().__init__(parent, width=width, height=height, bg=T.BG,
                          highlightthickness=0, bd=0, cursor="hand2")
         self.variable = variable
@@ -884,9 +885,9 @@ class ToggleSwitch(tk.Canvas):
         r = h / 2
         t = max(0.0, min(1.0, self._t))
         color = _lerp("#2a3746", T.PRIMARY, t)
-        self._round(1, 1, w - 1, h - 1, r, color, "")
-        kx = 3 + (w - h) * t
-        self._round(kx, 3, kx + h - 6, h - 3, (h - 6) / 2, "#e8f2fa", "")
+        self._round(px(1), px(1), w - px(1), h - px(1), r, color, "")
+        kx = px(3) + (w - h) * t
+        self._round(kx, px(3), kx + h - px(6), h - px(3), (h - px(6)) / 2, "#e8f2fa", "")
 
     def _round(self, x1, y1, x2, y2, r, fill, outline):
         r = min(r, (x2 - x1) / 2, (y2 - y1) / 2)

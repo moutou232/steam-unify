@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .dpi import px as _px
+
 # Surfaces
 BG = "#0d1117"
 SURFACE = "#141b24"
@@ -25,18 +27,18 @@ WARNING = "#e0a84a"
 DANGER = "#d66a6a"
 SELECTION = "#1d3a50"
 
-# Spacing
-SPACE_1 = 4
-SPACE_2 = 8
-SPACE_3 = 12
-SPACE_4 = 16
-SPACE_5 = 24
+# Spacing (96-dpi design pixels, scaled to the current display DPI)
+SPACE_1 = _px(4)
+SPACE_2 = _px(8)
+SPACE_3 = _px(12)
+SPACE_4 = _px(16)
+SPACE_5 = _px(24)
 
 # Shape
-RADIUS_CARD = 10
-RADIUS_CONTROL = 6
-ROW_HEIGHT = 34
-HEADER_HEIGHT = 56
+RADIUS_CARD = _px(10)
+RADIUS_CONTROL = _px(6)
+ROW_HEIGHT = _px(34)
+HEADER_HEIGHT = _px(56)
 
 FONT = "Microsoft YaHei UI"
 FONT_SMALL = (FONT, 8)

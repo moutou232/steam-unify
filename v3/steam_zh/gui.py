@@ -47,6 +47,7 @@ from .gui_dialogs import (
     NameEditDialog,
     SettingsDialog,
 )
+from .dpi import px
 from .state import APP_VERSION, State
 from .gui_plan_dialogs import PlanImportDialog
 from .ui_anim import Animator, set_motion_mode
@@ -67,18 +68,14 @@ class SteamZhApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title(APP_TITLE)
-        try:
-            scaling = float(root.tk.call("tk", "scaling")) or 1.0
-        except Exception:
-            scaling = 1.0
         self.settings = State.load_settings()
         set_motion_mode(str(self.settings.get("ui_motion") or "full"))
         sw = root.winfo_screenwidth()
         sh = root.winfo_screenheight()
-        w = min(sw, 1200)
-        h = min(sh, 800)
+        w = min(sw, px(1200))
+        h = min(sh, px(800))
         self.root.geometry(f"{w}x{h}+{max(0, (sw - w) // 2)}+{max(0, (sh - h) // 2)}")
-        self.root.minsize(1100, 720)
+        self.root.minsize(px(1100), px(720))
         self.root.configure(bg=BG)
         self.root.option_add("*TCombobox*Listbox.background", PANEL2)
         self.root.option_add("*TCombobox*Listbox.foreground", FG)
@@ -216,57 +213,57 @@ class SteamZhApp:
             font=(T.FONT, 9),
         )
         style.configure("TButton", background=T.SURFACE_2, foreground=T.TEXT,
-                        padding=(10, 5), borderwidth=0, focusthickness=0,
+                        padding=(px(10), px(5)), borderwidth=0, focusthickness=0,
                         font=(T.FONT, 9))
         style.map("TButton",
                   background=[("active", T.SURFACE_3), ("disabled", "#151d27")],
                   foreground=[("disabled", T.DIM)],
                   relief=[("pressed", "flat")])
         style.configure("Primary.TButton", background=T.PRIMARY, foreground="white",
-                        padding=(14, 6), borderwidth=0,
+                        padding=(px(14), px(6)), borderwidth=0,
                         font=(T.FONT, 9, "bold"))
         style.map("Primary.TButton",
                   background=[("active", T.PRIMARY_HOVER), ("pressed", T.PRIMARY_PRESSED),
                               ("disabled", "#26333f")],
                   foreground=[("disabled", T.DIM)])
         style.configure("Accent.TButton", background=T.PRIMARY, foreground="white",
-                        padding=(12, 5), borderwidth=0,
+                        padding=(px(12), px(5)), borderwidth=0,
                         font=(T.FONT, 9, "bold"))
         style.map("Accent.TButton",
                   background=[("active", T.PRIMARY_HOVER), ("disabled", "#26333f")],
                   foreground=[("disabled", T.DIM)])
         style.configure("Secondary.TButton", background=T.SURFACE_2, foreground=T.TEXT,
-                        padding=(10, 5), borderwidth=0)
+                        padding=(px(10), px(5)), borderwidth=0)
         style.map("Secondary.TButton", background=[("active", T.SURFACE_3),
                                                    ("disabled", "#151d27")],
                   foreground=[("disabled", T.DIM)])
         style.configure("Ghost.TButton", background=BG, foreground=T.MUTED,
-                        padding=(8, 4), borderwidth=0)
+                        padding=(px(8), px(4)), borderwidth=0)
         style.map("Ghost.TButton", background=[("active", T.SURFACE_2)],
                   foreground=[("active", T.TEXT)])
         style.configure("Tool.TMenubutton", background=T.SURFACE_2, foreground=T.TEXT,
-                        padding=(10, 5), borderwidth=0)
+                        padding=(px(10), px(5)), borderwidth=0)
         style.map("Tool.TMenubutton", background=[("active", T.SURFACE_3)])
         style.configure("Danger.TButton", background="#40232a", foreground=T.DANGER,
-                        padding=(10, 5))
+                        padding=(px(10), px(5)))
         style.map("Danger.TButton", background=[("active", "#5a2b34")])
-        style.configure("Small.TButton", padding=(5, 2),
+        style.configure("Small.TButton", padding=(px(5), px(2)),
                         font=(T.FONT, 8), background=T.SURFACE_2)
         style.map("Small.TButton", background=[("active", T.SURFACE_3)])
         style.configure("Group.TLabel", background=BG, foreground=T.MUTED,
                         font=(T.FONT, 8))
         style.configure("Sidebar.Treeview", background=T.SURFACE,
                         fieldbackground=T.SURFACE, foreground=T.TEXT,
-                        rowheight=30, borderwidth=0, font=(T.FONT, 9))
+                        rowheight=px(30), borderwidth=0, font=(T.FONT, 9))
         style.map("Sidebar.Treeview",
                   background=[("selected", T.SELECTION)],
                   foreground=[("selected", "#ffffff")])
         style.configure("TEntry", fieldbackground=T.SURFACE_2, foreground=T.TEXT,
-                        bordercolor=T.BORDER, insertcolor=T.ACCENT, padding=(8, 5))
+                        bordercolor=T.BORDER, insertcolor=T.ACCENT, padding=(px(8), px(5)))
         style.configure("TCombobox", fieldbackground=T.SURFACE_2, background=T.SURFACE_2,
                         foreground=T.TEXT, arrowcolor=T.MUTED,
                         selectbackground=T.SURFACE_2, selectforeground=T.TEXT,
-                        bordercolor=T.BORDER, padding=(6, 4))
+                        bordercolor=T.BORDER, padding=(px(6), px(4)))
         style.map("TCombobox",
                   fieldbackground=[("readonly", T.SURFACE_2)],
                   foreground=[("readonly", T.TEXT)],
@@ -275,7 +272,7 @@ class SteamZhApp:
         style.configure("TCheckbutton", background=BG, foreground=T.MUTED)
         style.configure("TNotebook", background=T.SURFACE, borderwidth=0)
         style.configure("TNotebook.Tab", background=T.SURFACE_2, foreground=T.MUTED,
-                        padding=(12, 5), font=(T.FONT, 9))
+                        padding=(px(12), px(5)), font=(T.FONT, 9))
         style.map("TNotebook.Tab", background=[("selected", T.SURFACE_3)],
                   foreground=[("selected", T.TEXT)])
         style.configure("TProgressbar", background=T.ACCENT, troughcolor=T.SURFACE_2,
@@ -457,28 +454,28 @@ class SteamZhApp:
         tk.Label(parent, text="搜索", bg=BG, fg=MUTED).pack(side="left")
         self.search_var = tk.StringVar()
         self.search_var.trace_add("write", lambda *_: self._schedule_table_refresh())
-        search_field = RoundedField(parent, width=220, height=32)
-        search_field.pack(side="left", padx=(6, 12))
+        search_field = RoundedField(parent, width=px(220), height=px(32))
+        search_field.pack(side="left", padx=(px(6), px(12)))
         entry = tk.Entry(
             search_field.inner, textvariable=self.search_var, bg=PANEL2, fg=FG,
             insertbackground=FG, relief="flat", bd=0,
         )
         self.search_entry = entry
-        entry.pack(fill="both", expand=True, padx=1, pady=1)
+        entry.pack(fill="both", expand=True, padx=px(1), pady=px(1))
         tk.Label(parent, text="状态", bg=BG, fg=MUTED).pack(side="left")
         self.filter_var = tk.StringVar(value="全部")
         status_combo = AnimatedSelect(parent, self.filter_var, STATUS_FILTERS,
                                       command=self.refresh_table, width=96)
-        status_combo.pack(side="left", padx=(4, 8))
+        status_combo.pack(side="left", padx=(px(4), px(8)))
         tk.Label(parent, text="收藏集", bg=BG, fg=MUTED).pack(side="left")
         self.category_var = tk.StringVar(value="全部分类")
         self.cat_combo = AnimatedSelect(parent, self.category_var, ["全部分类"],
                                         command=self.refresh_table, width=150)
-        self.cat_combo.pack(side="left", padx=(4, 8))
+        self.cat_combo.pack(side="left", padx=(px(4), px(8)))
         self.installed_var = tk.BooleanVar(value=False)
         ToggleSwitch(parent, self.installed_var, command=self.refresh_table).pack(
-            side="left", padx=(2, 4))
-        tk.Label(parent, text="仅已安装", bg=BG, fg=MUTED).pack(side="left", padx=(0, 8))
+            side="left", padx=(px(2), px(4)))
+        tk.Label(parent, text="仅已安装", bg=BG, fg=MUTED).pack(side="left", padx=(px(0), px(8)))
 
     # ------------------------------------------------------------- logging
     def log(self, message: str) -> None:
@@ -504,7 +501,7 @@ class SteamZhApp:
                 self.log_frame.place_forget()
                 return
             def shrink(t):
-                h = max(0, int(178 * (1 - t)))
+                h = max(0, int(px(178) * (1 - t)))
                 self.log_frame.place(relx=0, rely=1.0, anchor="sw", relwidth=1.0, height=h)
             animator.animate(200, shrink, self.log_frame.place_forget)
             return
@@ -513,11 +510,11 @@ class SteamZhApp:
         self.log_frame.place(relx=0, rely=1.0, anchor="sw", relwidth=1.0, height=0)
         self.log_frame.lift()
         if animator is None:
-            self.log_frame.place(relx=0, rely=1.0, anchor="sw", relwidth=1.0, height=178)
+            self.log_frame.place(relx=0, rely=1.0, anchor="sw", relwidth=1.0, height=px(178))
             return
         def grow(t):
             self.log_frame.place(relx=0, rely=1.0, anchor="sw", relwidth=1.0,
-                                 height=int(178 * t))
+                                 height=int(px(178) * t))
         animator.animate(220, grow)
 
     # --------------------------------------------------------------- tasks
@@ -1369,9 +1366,9 @@ class SteamZhApp:
         win.configure(bg=BG)
         win.transient(self.root)
         win.grab_set()
-        tk.Label(win, text="选择要还原的 Steam 本地缓存备份：", bg=BG, fg=FG).pack(padx=12, pady=8)
+        tk.Label(win, text="选择要还原的 Steam 本地缓存备份：", bg=BG, fg=FG).pack(padx=px(12), pady=px(8))
         lb = tk.Listbox(win, width=60, height=10, bg=PANEL2, fg=FG, relief="flat")
-        lb.pack(padx=12, pady=6)
+        lb.pack(padx=px(12), pady=px(6))
         for b in backups:
             lb.insert("end", b.name)
         lb.selection_set(0)
@@ -1379,7 +1376,7 @@ class SteamZhApp:
         tk.Checkbutton(
             win, text="还原后重新启动 Steam", variable=restart_var, bg=BG, fg=FG,
             selectcolor=PANEL2, activebackground=BG, activeforeground=FG,
-        ).pack(anchor="w", padx=12)
+        ).pack(anchor="w", padx=px(12))
 
         def do_restore():
             sel = lb.curselection()
@@ -1402,7 +1399,7 @@ class SteamZhApp:
 
             self.run_task("restore", work)
 
-        tk.Button(win, text="还原", command=do_restore, bg=ACCENT, fg="white").pack(pady=8)
+        tk.Button(win, text="还原", command=do_restore, bg=ACCENT, fg="white").pack(pady=px(8))
 
     def on_export(self) -> None:
         if not self.ctx:
@@ -1875,60 +1872,60 @@ class SteamZhApp:
         self.sel_var = tk.StringVar(value="")
         self._build_menubar()
 
-        header = tk.Frame(self.root, bg=PANEL, height=50)
+        header = tk.Frame(self.root, bg=PANEL, height=px(50))
         header.pack(fill="x", side="top")
         header.pack_propagate(False)
         tk.Label(header, text=f"Steam 统译 v{APP_VERSION}", bg=PANEL, fg="#ffffff",
-                 font=("Microsoft YaHei UI", 16, "bold")).pack(side="left", padx=16)
+                 font=("Microsoft YaHei UI", 16, "bold")).pack(side="left", padx=px(16))
         tk.Label(header, text="翻译名称 / 分类整理 / 缓存级复原", bg=PANEL, fg=MUTED,
-                 font=("Microsoft YaHei UI", 9)).pack(side="left", padx=4)
+                 font=("Microsoft YaHei UI", 9)).pack(side="left", padx=px(4))
         self.header_status = tk.StringVar(value="正在加载 ...")
         tk.Label(header, textvariable=self.header_status, bg=PANEL, fg=ACCENT,
-                 font=("Microsoft YaHei UI", 9)).pack(side="right", padx=16)
+                 font=("Microsoft YaHei UI", 9)).pack(side="right", padx=px(16))
 
-        status_bar = tk.Frame(self.root, bg=PANEL, height=26)
+        status_bar = tk.Frame(self.root, bg=PANEL, height=px(26))
         status_bar.pack(fill="x", side="bottom")
         status_bar.pack_propagate(False)
         tk.Label(status_bar, textvariable=self.status_var, bg=PANEL, fg=MUTED,
-                 anchor="w", font=("Microsoft YaHei UI", 8)).pack(side="left", padx=8)
+                 anchor="w", font=("Microsoft YaHei UI", 8)).pack(side="left", padx=px(8))
         tk.Label(status_bar, textvariable=self.sel_var, bg=PANEL, fg=ACCENT,
-                 font=("Microsoft YaHei UI", 8)).pack(side="right", padx=5)
+                 font=("Microsoft YaHei UI", 8)).pack(side="right", padx=px(5))
         tk.Label(status_bar, textvariable=self.count_var, bg=PANEL, fg=MUTED,
-                 font=("Microsoft YaHei UI", 8)).pack(side="right", padx=5)
+                 font=("Microsoft YaHei UI", 8)).pack(side="right", padx=px(5))
         self.cancel_btn = ttk.Button(status_bar, text="取消", style="Small.TButton",
                                      command=self.on_cancel, state="disabled")
-        self.cancel_btn.pack(side="right", padx=4)
+        self.cancel_btn.pack(side="right", padx=px(4))
         self.log_toggle_btn = ttk.Button(status_bar, text="日志", style="Small.TButton",
                                          command=self._toggle_log)
-        self.log_toggle_btn.pack(side="right", padx=4)
-        self.progress = ttk.Progressbar(status_bar, mode="determinate", maximum=100, length=130)
-        self.progress.pack(side="right", padx=4)
+        self.log_toggle_btn.pack(side="right", padx=px(4))
+        self.progress = ttk.Progressbar(status_bar, mode="determinate", maximum=100, length=px(130))
+        self.progress.pack(side="right", padx=px(4))
 
         body = tk.Frame(self.root, bg=BG)
-        body.pack(fill="both", expand=True, padx=12, pady=(8, 6))
+        body.pack(fill="both", expand=True, padx=px(12), pady=(px(8), px(6)))
         self._inspector_animator = Animator(self.root)
         self._log_animator = Animator(self.root)
         self._wipe_animator = Animator(self.root)
         self._slide_animator = Animator(self.root)
         self._slide_overlay = None
         self._slide_ticket = 0
-        sidebar_surface = RoundedSurface(body, width=208, radius=14, padding=10)
-        sidebar_surface.pack(side="left", fill="y", padx=(0, 8))
+        sidebar_surface = RoundedSurface(body, width=px(208), radius=px(14), padding=px(10))
+        sidebar_surface.pack(side="left", fill="y", padx=(px(0), px(8)))
         sidebar_surface.pack_propagate(False)
         sidebar = sidebar_surface.inner
         tk.Label(sidebar, text="导航", bg=PANEL, fg=MUTED,
-                 font=("Microsoft YaHei UI", 9, "bold"), anchor="w").pack(fill="x", padx=14, pady=(8, 4))
+                 font=("Microsoft YaHei UI", 9, "bold"), anchor="w").pack(fill="x", padx=px(14), pady=(px(8), px(4)))
         sb_wrap = tk.Frame(sidebar, bg=PANEL)
-        sb_wrap.pack(fill="both", expand=True, padx=(4, 0), pady=(0, 6))
+        sb_wrap.pack(fill="both", expand=True, padx=(px(4), px(0)), pady=(px(0), px(6)))
         self.sidebar = SidebarList(sb_wrap, command=self._on_sidebar)
         self.sidebar.pack(fill="both", expand=True)
 
-        self.inspector = RoundedSurface(body, width=320, radius=14, padding=10)
-        self.inspector.pack(side="right", fill="y", padx=(8, 0))
+        self.inspector = RoundedSurface(body, width=px(320), radius=px(14), padding=px(10))
+        self.inspector.pack(side="right", fill="y", padx=(px(8), px(0)))
         self.inspector.pack_propagate(False)
         self._build_inspector(self.inspector.inner)
 
-        main_surface = RoundedSurface(body, radius=14, padding=10)
+        main_surface = RoundedSurface(body, radius=px(14), padding=px(10))
         main_surface.pack(side="left", fill="both", expand=True)
         main_surface.pack_propagate(False)
         main = main_surface.inner
@@ -1938,16 +1935,16 @@ class SteamZhApp:
         main.grid_rowconfigure(3, weight=1)
         main.grid_columnconfigure(0, weight=1)
         tabs = tk.Frame(main, bg=BG)
-        tabs.grid(row=0, column=0, sticky="ew", padx=12, pady=(6, 0))
+        tabs.grid(row=0, column=0, sticky="ew", padx=px(12), pady=(px(6), px(0)))
         self._build_tabs(tabs)
         actions = tk.Frame(main, bg=BG)
-        actions.grid(row=1, column=0, sticky="ew", padx=12, pady=(6, 4))
+        actions.grid(row=1, column=0, sticky="ew", padx=px(12), pady=(px(6), px(4)))
         self._build_action_bar(actions)
         filters = tk.Frame(main, bg=BG)
-        filters.grid(row=2, column=0, sticky="ew", padx=12, pady=2)
+        filters.grid(row=2, column=0, sticky="ew", padx=px(12), pady=px(2))
         self._build_filters(filters)
         table_frame = tk.Frame(main, bg=BG)
-        table_frame.grid(row=3, column=0, sticky="nsew", padx=12, pady=4)
+        table_frame.grid(row=3, column=0, sticky="nsew", padx=px(12), pady=px(4))
         self.table = ui_widgets.TagTable(
             table_frame,
             on_selection=self._on_table_selection,
@@ -1964,9 +1961,9 @@ class SteamZhApp:
         log_head.pack(fill="x")
         self.log_last_var = tk.StringVar(value="日志")
         tk.Label(log_head, textvariable=self.log_last_var, bg=PANEL, fg=MUTED,
-                 anchor="w", font=("Microsoft YaHei UI", 9)).pack(side="left", padx=8, pady=3, fill="x", expand=True)
+                 anchor="w", font=("Microsoft YaHei UI", 9)).pack(side="left", padx=px(8), pady=px(3), fill="x", expand=True)
         ttk.Button(log_head, text="收起", style="Small.TButton",
-                   command=self._toggle_log).pack(side="right", padx=4, pady=2)
+                   command=self._toggle_log).pack(side="right", padx=px(4), pady=px(2))
         self.log_body = tk.Frame(self.log_frame, bg=BG)
         self.log_body.pack(fill="both", expand=True)
         self.log_text = tk.Text(self.log_body, height=6, bg="#0e141b", fg=MUTED,
@@ -1979,13 +1976,13 @@ class SteamZhApp:
         self._set_workspace(DEFAULT_WORKSPACE, initial=True)
 
     def _build_menubar(self) -> None:
-        bar = tk.Frame(self.root, bg="#0e141b", height=26)
+        bar = tk.Frame(self.root, bg="#0e141b", height=px(26))
         bar.pack(fill="x", side="top")
         bar.pack_propagate(False)
         def add(label):
             mb = tk.Menubutton(bar, text=label, bg="#0e141b", fg=FG,
                                activebackground="#2a475e", activeforeground="#ffffff",
-                               bd=0, padx=10, pady=2, font=("Microsoft YaHei UI", 9))
+                               bd=0, padx=px(10), pady=px(2), font=("Microsoft YaHei UI", 9))
             menu = tk.Menu(mb, tearoff=0, bg=PANEL2, fg=FG,
                            activebackground="#2a475e", activeforeground="#ffffff")
             mb.configure(menu=menu); mb.pack(side="left"); return menu
@@ -2021,7 +2018,7 @@ class SteamZhApp:
         self.tabbar = TabBar(parent, WORKSPACES, self._set_workspace)
         self.tabbar.pack(side="left", fill="x", expand=True)
         ttk.Button(parent, text="参考源", style="Small.TButton",
-                   command=self._toggle_inspector).pack(side="right", padx=(8, 0))
+                   command=self._toggle_inspector).pack(side="right", padx=(px(8), px(0)))
 
     def _build_action_bar(self, parent):
         self.action_frames = {}; self.buttons = {}
@@ -2030,11 +2027,11 @@ class SteamZhApp:
             groups = rows if rows is not None else [specs]
             for row_specs in groups:
                 row = tk.Frame(frame, bg=BG)
-                row.pack(side="top", fill="x", pady=(0, 4))
+                row.pack(side="top", fill="x", pady=(px(0), px(4)))
                 for key, text, command, style_name in row_specs:
                     kind = "primary" if "Accent" in style_name or "Primary" in style_name else "secondary"
                     b = MotionButton(row, text, command, kind=kind)
-                    b.pack(side="left", padx=(0, 6)); self.buttons[key] = b
+                    b.pack(side="left", padx=(px(0), px(6))); self.buttons[key] = b
         make("names", [
             ("auto_translate", "自动翻译", self.on_translate, "Primary.TButton"),
             ("apply_names", "应用全部名称", lambda: self.on_apply(False, "names"), ""),
@@ -2069,35 +2066,35 @@ class SteamZhApp:
             None,
             ("设置", None, self.on_settings),
         ])
-        tools.pack(side="left", padx=(0, 4))
+        tools.pack(side="left", padx=(px(0), px(4)))
         danger = AnimatedMenuButton(right, "⚠ 复原", [
             ("只复原游戏名称…", None, lambda: self.on_undo_all("names")),
         ])
         danger.pack(side="left")
 
     def _build_inspector(self, parent):
-        head = tk.Frame(parent, bg=PANEL); head.pack(fill="x", padx=8, pady=(6, 2))
+        head = tk.Frame(parent, bg=PANEL); head.pack(fill="x", padx=px(8), pady=(px(6), px(2)))
         tk.Label(head, text="参考源", bg=PANEL, fg="#ffffff",
                  font=("Microsoft YaHei UI", 10, "bold")).pack(side="left")
         ttk.Button(head, text="收起", style="Small.TButton",
                    command=self._toggle_inspector).pack(side="right")
         self.inspector_notebook = ttk.Notebook(parent)
-        self.inspector_notebook.pack(fill="both", expand=True, padx=6, pady=4)
+        self.inspector_notebook.pack(fill="both", expand=True, padx=px(6), pady=px(4))
         name_tab = tk.Frame(self.inspector_notebook, bg=BG)
         self.inspector_notebook.add(name_tab, text="译名参考")
         self.name_source_text = tk.Text(name_tab, height=12, bg=PANEL2, fg=FG,
                                         relief="flat", wrap="word", font=("Microsoft YaHei UI", 9))
-        self.name_source_text.pack(fill="both", expand=True, padx=4, pady=4)
+        self.name_source_text.pack(fill="both", expand=True, padx=px(4), pady=px(4))
         self.name_choice_var = tk.StringVar()
         self.name_choice = ttk.Combobox(name_tab, textvariable=self.name_choice_var, state="readonly")
-        self.name_choice.pack(fill="x", padx=4, pady=2)
-        row = tk.Frame(name_tab, bg=BG); row.pack(fill="x", padx=4, pady=(2, 6))
+        self.name_choice.pack(fill="x", padx=px(4), pady=px(2))
+        row = tk.Frame(name_tab, bg=BG); row.pack(fill="x", padx=px(4), pady=(px(2), px(6)))
         ttk.Button(row, text="获取参考译名", style="Small.TButton",
-                   command=self._fetch_selected_sources).pack(side="left", padx=2)
+                   command=self._fetch_selected_sources).pack(side="left", padx=px(2))
         ttk.Button(row, text="使用选中译名", style="Accent.TButton",
-                   command=self._use_selected_candidate).pack(side="left", padx=2)
+                   command=self._use_selected_candidate).pack(side="left", padx=px(2))
         ttk.Button(row, text="打开来源", style="Small.TButton",
-                   command=self._open_selected_source).pack(side="left", padx=2)
+                   command=self._open_selected_source).pack(side="left", padx=px(2))
         self._inspector_candidates = []
 
     def _set_workspace(self, workspace: str, initial: bool = False) -> None:
@@ -2147,7 +2144,7 @@ class SteamZhApp:
             x = main.winfo_rootx()
             y = main.winfo_rooty()
             w = max(150, main.winfo_width())
-            h = max(100, main.winfo_height())
+            h = max(px(100), main.winfo_height())
             image = ImageGrab.grab((x, y, x + w, y + h))
             image = self._fit_preview_image(image, w, h)
             photo = ImageTk.PhotoImage(image)
@@ -2245,7 +2242,7 @@ class SteamZhApp:
             self._inspector_animator.animate(180, shrink, done)
         else:
             self.inspector.configure(width=0)
-            self.inspector.pack(side="right", fill="y", padx=(8, 0), before=None)
+            self.inspector.pack(side="right", fill="y", padx=(px(8), px(0)), before=None)
             self.inspector_visible = True
             def grow(t):
                 try:
@@ -2297,10 +2294,12 @@ class SteamZhApp:
 
 
 def main() -> None:
-    from . import paths
+    from . import dpi, paths
 
     paths.ensure_data()
+    dpi.init()
     root = tk.Tk()
+    dpi.apply_tk_scaling(root)
     SteamZhApp(root)
     root.mainloop()
 
