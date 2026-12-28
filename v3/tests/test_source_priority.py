@@ -21,7 +21,7 @@ class PriorityTests(unittest.TestCase):
     def test_normalize_empty_uses_default(self):
         order = providers.normalize_priority_order([])
         self.assertEqual(order, providers.DEFAULT_SOURCE_ORDER)
-        self.assertEqual(order[0], "xiaoheihe")
+        self.assertEqual(order[:2], ["dictionary", "steam_official"])
 
     def test_user_order_wins(self):
         items = [

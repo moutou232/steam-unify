@@ -19,7 +19,7 @@ from steam_zh.state import State
 
 def cmd_scan() -> int:
     settings = State.load_settings()
-    ctx = service.load_context(settings)
+    ctx = service.load_context(settings, read_only=True)
     for warning in getattr(ctx, "warnings", []):
         print(f"warning: {warning}", file=sys.stderr)
     for g in ctx.games:
@@ -44,12 +44,14 @@ def cmd_autofix() -> int:
         log=lambda m: print(m, file=sys.stderr),
     )
     print(f"applied={res.names_applied} collections={res.collections_changed}", file=sys.stderr)
-    return 0
+    for warning in res.warnings:
+        print(warning, file=sys.stderr)
+    return 2 if res.verify_failed or res.drifted or res.cache_missing_after_restart else 0
 
 
 def cmd_report(path: str) -> int:
     settings = State.load_settings()
-    ctx = service.load_context(settings)
+    ctx = service.load_context(settings, read_only=True)
     service.export_report(ctx, Path(path))
     print(f"written {path}", file=sys.stderr)
     return 0
@@ -57,7 +59,7 @@ def cmd_report(path: str) -> int:
 
 def cmd_drift() -> int:
     settings = State.load_settings()
-    ctx = service.load_context(settings)
+    ctx = service.load_context(settings, read_only=True)
     report = guard.scan_drift(ctx.env, ctx.state)
     print(report.summary())
     if report.drifted:
@@ -80,6 +82,8 @@ def cmd_guard_repair(restart: bool, lock: bool) -> int:
     log = lambda m: print(m, file=sys.stderr)
     report = guard.scan_drift(ctx.env, ctx.state)
     log(report.summary())
+    if not report.present:
+        return 2
     if not report.count and not lock:
         return 0
     res = guard.repair_drift(
@@ -90,7 +94,9 @@ def cmd_guard_repair(restart: bool, lock: bool) -> int:
         f"repaired={res.repaired} locked={res.locked} failed={len(res.failed)}",
         file=sys.stderr,
     )
-    return 0 if not res.failed else 2
+    if res.need_close:
+        log(res.summary())
+    return 2 if res.failed or res.need_close or res.warnings else 0
 
 
 def _ensure_stdio() -> None:
@@ -120,11 +126,9 @@ def _ensure_stdio() -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    from steam_zh import paths
-
     _ensure_stdio()
-    paths.ensure_data()
     parser = argparse.ArgumentParser(description="Steam 统译 (Steam Unify)")
+    parser.add_argument("--test-sources", action="store_true", help="用公开样本逐个实测翻译源，不读取游戏库")
     parser.add_argument("--scan", action="store_true", help="扫描并打印清单，不写文件")
     parser.add_argument("--autofix", action="store_true", help="静默修复已应用的中文名")
     parser.add_argument("--drift", action="store_true",
@@ -137,6 +141,12 @@ def main(argv: list[str] | None = None) -> int:
                         help="配合 --guard-repair：把写过的 appinfo 文件设为只读")
     parser.add_argument("--report", metavar="CSV", help="导出清单到 CSV")
     args = parser.parse_args(argv)
+    if args.test_sources:
+        from steam_zh import providers
+        proxy = State.load_settings().get("proxy") or None
+        results = providers.probe_sources(proxy)
+        print(providers.format_probe(results))
+        return 0 if all(r["status"] == "ok" for r in results.values()) else 2
     if args.scan:
         return cmd_scan()
     if args.autofix:

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 import json
+import tempfile
 import os
 import shutil
 import stat
@@ -57,34 +59,25 @@ def _copy(src: Path, dst: Path) -> None:
 
 def _probe_writable(directory: Path) -> None:
     directory.mkdir(parents=True, exist_ok=True)
-    probe = directory / ".steam_zh_write_probe"
-    try:
-        with open(probe, "wb") as f:
-            f.write(b"ok")
-            f.flush()
-            os.fsync(f.fileno())
-    finally:
-        try:
-            probe.unlink()
-        except OSError:
-            pass
+    with tempfile.TemporaryFile(dir=directory) as probe:
+        probe.write(b"ok")
+        probe.flush()
+        os.fsync(probe.fileno())
 
 
-def preflight_writable(env: steamenv.SteamEnv, *, include_appinfo: bool = True) -> None:
-    """Fail before closing Steam if any target directory is not writable."""
-    targets: list[Path] = []
+def preflight_writable(
+    env: steamenv.SteamEnv, *, include_appinfo: bool = True,
+    include_collections: bool = True, installed: dict | None = None,
+) -> None:
+    targets: set[Path] = set()
     if include_appinfo:
-        if env.appinfo.is_file():
-            targets.append(env.appinfo.parent)
-        if env.has_shards:
-            targets.append(env.shard_dir)
-        if not env.appinfo.is_file() and not env.has_shards:
-            targets.append(env.appinfo.parent)
-    targets += [env.cloudstorage]
-    for info in steamenv.installed_apps(env.root).values():
-        acf = info.get("acf")
-        if isinstance(acf, Path):
-            targets.append(acf.parent)
+        targets.add(env.appinfo.parent if env.appinfo.is_file() or not env.has_shards else env.shard_dir)
+        if installed is None:
+            installed = steamenv.installed_apps(env.root)
+        targets.update(info["acf"].parent for info in installed.values()
+                       if isinstance(info.get("acf"), Path))
+    if include_collections:
+        targets.add(env.cloudstorage)
     for d in targets:
         try:
             _probe_writable(d)
@@ -158,6 +151,13 @@ def unlock_all_shards(shard_dir: Path | None) -> int:
     return count
 
 
+def unlock_cache(info: cache.AppInfoCache) -> None:
+    if info.appinfo_path and is_readonly(info.appinfo_path):
+        _set_readonly(info.appinfo_path, False)
+    elif info.shard_dir:
+        unlock_all_shards(info.shard_dir)
+
+
 def names_from_state(state: State, appids: Iterable[int] | None = None) -> dict[int, str]:
     """Names the user asked for and that were already applied at least once."""
     wanted = set(appids) if appids is not None else None
@@ -220,17 +220,21 @@ def write_names(
         try:
             if (get_name(appid) or "") == zh and not get_localized(appid):
                 continue
-            orig_localized = remove_localized(appid)
-            if state is not None and orig_localized:
-                rec = state.get_app(appid)
-                if not rec.get("orig_localized"):
-                    rec["orig_localized"] = orig_localized
+            if not zh.strip() or any(c in zh for c in "\x00\r\n"):
+                raise ApplyError("名称为空或包含非法字符")
             set_name(appid, zh)
-            changed.append(appid)
         except Exception as exc:
             if warnings is not None:
                 label = (labels or {}).get(appid) or str(appid)
                 warnings.append(f"{label}: {exc}")
+            continue
+        # Once mutated, abort the transaction on any further error.
+        orig_localized = remove_localized(appid)
+        if state is not None and orig_localized:
+            rec = state.get_app(appid)
+            if not rec.get("orig_localized"):
+                rec["orig_localized"] = orig_localized
+        changed.append(appid)
     return changed
 
 
@@ -275,7 +279,7 @@ def lock_written_shards(cache_obj, appids: list[int], state: State | None) -> in
     wanted = set(appids)
     shards = getattr(cache_obj, "shards", None)
     info = getattr(cache_obj, "info", None)
-    kind = info.kind if info is not None else None
+    kind = info.kind if info is not None else getattr(cache_obj, "kind", None)
     if shards is not None:
         files = {
             sh.path for sh in shards.shards
@@ -285,17 +289,10 @@ def lock_written_shards(cache_obj, appids: list[int], state: State | None) -> in
             locked = state.data.get("locked_shards")
             if not isinstance(locked, list):
                 locked = state.data["locked_shards"] = []
-            directory = getattr(shards, "directory", None)
-            if directory is not None:
-                for name in list(locked):
-                    path = Path(directory) / str(name)
-                    if path.is_file():
-                        files.add(path)
+            files.update(sh.path for sh in shards.shards if sh.path.name in locked)
             for path in files:
                 _set_readonly(path, True)
-            for path in files:
-                if path.name not in locked:
-                    locked.append(path.name)
+            state.data["locked_shards"] = sorted(path.name for path in files)
         else:
             for path in files:
                 _set_readonly(path, True)
@@ -303,7 +300,7 @@ def lock_written_shards(cache_obj, appids: list[int], state: State | None) -> in
     target = getattr(cache_obj, "appinfo_path", None)
     if target is None and info is not None:
         target = info.appinfo_path
-    if target is not None and kind == cache.CacheKind.MONOLITHIC:
+    if wanted and target is not None and kind == cache.CacheKind.MONOLITHIC:
         _set_readonly(Path(target), True)
         return 1
     return 0
@@ -320,13 +317,14 @@ def backup(
     dest = steamenv.backup_dir(root)
     files: list[str] = []
     if env.has_shards:
-        shutil.copytree(env.shard_dir, dest / "appinfo")
-        files.append("appinfo/ (%d shards)" % len(list(env.shard_dir.glob("appinfo_*.vdf"))))
+        shards = list(env.shard_dir.glob("appinfo_*.vdf"))
+        for path in shards:
+            _copy(path, dest / "appinfo" / path.name)
+        files.append("appinfo/ (%d shards)" % len(shards))
     targets = [
         env.appinfo,
         env.namespace_file,
         env.namespaces_file,
-        env.localconfig,
     ]
     for p in targets:
         if p.is_file():
@@ -340,7 +338,12 @@ def backup(
         if isinstance(acf, Path) and acf.is_file():
             _copy(acf, acf_dir / acf.name)
             files.append(f"acf/{acf.name}")
+    # Settings may contain local paths and proxy credentials.
+    snapshot = {k: v for k, v in state.data.items() if k != "settings"}
+    (dest / "state.json").write_text(json.dumps(snapshot, ensure_ascii=False), encoding="utf-8")
+    files.append("state.json")
     manifest = {
+        "kind": "full",
         "created": now_ts(),
         "account": env.account,
         "steam_root": str(env.root),
@@ -360,8 +363,8 @@ def prune_backups(keep: int = 10, root: Path | None = None) -> None:
     if not base.is_dir():
         return
     dirs = sorted(
-        [p for p in base.iterdir() if p.is_dir() and (p / "manifest.json").is_file()],
-        key=lambda p: p.name,
+        [p for p in base.iterdir() if p.is_dir() and full_backup_account(p)],
+        key=lambda p: p.stat().st_mtime_ns,
         reverse=True,
     )
     for old in dirs[max(1, keep):]:
@@ -377,7 +380,7 @@ def _plan_names(
         if selected is not None and g.appid not in selected:
             continue
         rec = state.get_app(g.appid)
-        if rec.get("skipped"):
+        if rec.get("skipped") or rec.get("source") == "original":
             continue
         zh = str(rec.get("zh_name") or "").strip()
         if not zh:
@@ -396,10 +399,12 @@ def _sync_categories(
     log: Callable[[str], None] | None,
 ) -> None:
     computed: dict[str, list[int]] = {}
+    scope = set()
     for g in games:
         rec = state.get_app(g.appid)
         if rec.get("skipped"):
             continue
+        scope.add(g.appid)
         for cat in category_state.get_categories(rec):
             cat = str(cat).strip()
             if not cat or cat.lower() in SKIP_CATEGORIES:
@@ -407,8 +412,10 @@ def _sync_categories(
             bucket = computed.setdefault(cat, [])
             if g.appid not in bucket:
                 bucket.append(g.appid)
-    if not computed:
+    if not scope:
         return
+    for category in state.collection_ids:
+        computed.setdefault(category, [])
     if progress:
         progress("正在写入 Steam 收藏集 ...")
     ns = collections.load_json_array(env.namespace_file)
@@ -418,6 +425,7 @@ def _sync_categories(
         computed,
         state.collection_ids,
         state.collection_owned,
+        scope=scope,
     )
     result.collections_changed = changed
     result.collection_skipped = skipped
@@ -450,17 +458,26 @@ def apply_changes(
         raise ValueError(f"unknown apply mode: {mode}")
     result = ApplyResult()
     need_appinfo = mode != "categories"
+    planned, names = _plan_names(state, games, selected) if need_appinfo else ([], {})
+    if selected is not None and not selected:
+        return result
+    if mode == "names" and not names:
+        return result
+    result.names_expected = len(names)
     cache_info = cache.AppInfoCache.detect(env)
     if need_appinfo:
         cache_info.require(env.root)
     if log and need_appinfo:
         log(cache.diagnostic(env))
     snapshot = cache.CacheSnapshot.capture(cache_info) if need_appinfo else None
-    preflight_writable(env, include_appinfo=need_appinfo)
+    installed = steamenv.installed_apps(env.root)
+    preflight_writable(env, include_appinfo=need_appinfo, include_collections=mode != "names",
+                       installed={k: v for k, v in installed.items() if k in names})
+    previous = deepcopy(state.data)
     was_running = steamenv.steam_running()
     # Back up before closing Steam.  New Steam clients may remove the shard
     # directory on exit, so a post-shutdown backup can miss the cache.
-    result.backup = backup(env, state, steamenv.installed_apps(env.root))
+    result.backup = backup(env, state, installed)
     if was_running:
         if log:
             log("Steam 正在运行，正在自动关闭 ...")
@@ -469,7 +486,8 @@ def apply_changes(
             # Give Steam a moment to release its handles on cloudstorage files.
             time.sleep(2.0)
             if snapshot is not None:
-                snapshot.restore_if_missing(env, result.backup)
+                snapshot = snapshot.after_shutdown(env, result.backup)
+                cache_info = snapshot.info
         except Exception:
             if not steamenv.steam_running():
                 try:
@@ -482,32 +500,38 @@ def apply_changes(
     if progress:
         progress(f"已备份，正在写入 {cache_info.describe() if cache_info.exists else '分类收藏集'} ...")
 
-    # Make sure the cache is writable (we may have locked it previously).
-    if cache_info.kind == cache.CacheKind.MONOLITHIC and cache_info.appinfo_path and is_readonly(cache_info.appinfo_path):
-        _set_readonly(cache_info.appinfo_path, False)
-    if cache_info.kind == cache.CacheKind.SHARDS:
-        unlock_all_shards(cache_info.shard_dir)
-        if not lock_appinfo:
-            # Locking is off: the cache must stay writable for Steam.
-            state.data["locked_shards"] = []
-
     try:
-        if mode == "categories":
-            planned, names = [], {}
-        else:
-            planned, names = _plan_names(state, games, selected)
-        result.names_expected = len(names)
+        if snapshot is not None:
+            unlock_cache(cache_info)
+            if not lock_appinfo:
+                state.data["locked_shards"] = []
         changed_ids: list[int] = []
         if mode != "categories" and snapshot is not None:
             labels = {g.appid: f"{g.appid} {g.name}" for g in planned}
+            get_name, get_localized, _, _ = _names_accessor(snapshot)
+            before = {appid: (get_name(appid), get_localized(appid)) for appid in names}
             changed_ids = write_names(
                 snapshot, names, state=state, warnings=result.warnings, labels=labels
             )
             if changed_ids:
                 save_names(snapshot)
                 _verify_cache_written(snapshot, changed_ids, names)
+            result.verify_failed = [appid for appid, title in names.items()
+                                    if get_name(appid) != title or get_localized(appid)]
+            for appid in result.verify_failed:
+                names.pop(appid)
+            for appid in names:
+                rec = state.get_app(appid)
+                original, localized = before[appid]
+                if original and not rec.get("applied") and "pre_apply_name" not in rec:
+                    rec["pre_apply_name"] = original
+                    rec["pre_apply_localized"] = localized
+                if rec.get("pre_apply_name") and "pre_apply_acf" not in rec:
+                    acf_name = installed.get(appid, {}).get("name")
+                    if acf_name:
+                        rec["pre_apply_acf"] = acf_name
             if lock_appinfo:
-                result.locked_shards = lock_written_shards(snapshot, changed_ids, state)
+                result.locked_shards = lock_written_shards(snapshot, list(names), state)
 
         result.names_applied = len(changed_ids)
         if log:
@@ -518,26 +542,24 @@ def apply_changes(
             )
 
         # Update installed games' ACF name (cosmetic, but keeps things consistent).
-        for appid in changed_ids:
-            info = steamenv.installed_apps(env.root).get(appid)
+        for appid in names:
+            info = installed.get(appid)
             if not info:
                 continue
             acf = info.get("acf")
             if not isinstance(acf, Path) or not acf.is_file():
                 continue
             try:
-                raw = acf.read_text(encoding="utf-8")
-                new = vdftext.replace_appmanifest_name(raw, names[appid])
-                if new != raw:
-                    acf.write_text(new, encoding="utf-8")
+                if vdftext.update_appmanifest(acf, names[appid]):
                     result.acfs_updated += 1
             except Exception as exc:
                 result.warnings.append(f"更新 {acf.name} 失败: {exc}")
 
         if mode != "names":
-            _sync_categories(env, state, games, result, progress, log)
+            scoped = games if selected is None else [g for g in games if g.appid in selected]
+            _sync_categories(env, state, scoped, result, progress, log)
 
-        for appid in changed_ids:
+        for appid in names:
             state.set_app(appid, applied=True, applied_at=now_ts())
         state.save()
         if log:
@@ -546,12 +568,13 @@ def apply_changes(
         # Roll back the files we may have already changed.
         if result.backup:
             try:
-                _restore_files(env, state, result.backup, restore_state=False)
+                _restore_files(env, state, result.backup, restore_state=False, mode=mode)
                 if log:
                     log("写入失败，已自动回滚到本次备份")
             except Exception as exc:
                 if log:
                     log(f"自动回滚失败: {exc}")
+        state.data = previous
         # Never leave Steam closed after a failed apply.
         if (was_running or restart) and not steamenv.steam_running():
             try:
@@ -623,11 +646,10 @@ def _restore_cache_from_backup(env: steamenv.SteamEnv, backup_dir: Path | None) 
     backup_dir = Path(backup_dir)
     shard_backup = backup_dir / "appinfo"
     if shard_backup.is_dir():
-        _force_rmtree(env.shard_dir)
-        shutil.copytree(shard_backup, env.shard_dir)
+        shutil.copytree(shard_backup, env.shard_dir, dirs_exist_ok=True)
         unlock_all_shards(env.shard_dir)
         return True
-    for candidate in (backup_dir / "appcache" / "appinfo.vdf", backup_dir / "appinfo.vdf"):
+    for candidate in (backup_dir / "appcache" / "appinfo.vdf", backup_dir / "steamapps" / "appinfo.vdf", backup_dir / "appinfo.vdf"):
         if candidate.is_file():
             _copy(candidate, env.appinfo)
             return True
@@ -664,75 +686,68 @@ def _reconcile_after_restart(
             log("Steam 在预期时间内没有重建 appinfo 缓存；稍后可用“检查名称覆盖”补写名称")
         return
 
-    # Steam writes shards progressively, then downloads deltas a bit later.
-    time.sleep(3.0)
+    time.sleep(confirm_wait)
+    try:
+        view = cache.AppInfoCache.detect(env).load_names()
+    except Exception as exc:
+        result.cache_missing_after_restart = True
+        result.warnings.append(f"无法再次读取缓存，未完成名称核对：{exc}")
+        return
     diff = cache.compare_names(view, names)
+    result.cache_rebuilt = written_kind is not None and written_kind != view.kind
     if diff.ok:
-        time.sleep(confirm_wait)
-        try:
-            again = cache.AppInfoCache.detect(env, wait=0.0).load_names()
-        except Exception:
-            again = None
-        if again is not None:
-            second = cache.compare_names(again, names)
-            if second.ok:
-                result.cache_ready = True
-                if log:
-                    log(f"名称核对完成：{len(names)} 个中文名全部生效")
-                return
-            view, diff = again, second
-        else:
-            result.cache_ready = True
-            if log:
-                log(f"名称核对完成：{len(names)} 个中文名全部生效")
-            return
-
-    if written_kind is not None and written_kind != view.kind:
-        result.cache_rebuilt = True
+        result.cache_ready = True
+        return
+    if not diff.drifted:
+        result.verify_failed.extend(diff.missing)
+        result.warnings.append(f"重启后缓存中缺少 {len(diff.missing)} 个游戏，未补写。")
+        return
     if log:
-        log(
-            f"Steam 已替换 {len(diff.drifted)} 个游戏的元数据，"
-            f"正在把中文名补写回 {view.kind.value} 缓存 ..."
-        )
+        log(f"Steam 已替换 {len(diff.drifted)} 个游戏的元数据，正在补写 ...")
+    closed = False
     try:
         if steamenv.steam_running():
             steamenv.close_steam(env, log=log)
-            time.sleep(1.5)
-        fresh_info = cache.AppInfoCache.detect(env, wait=30.0)
-        if not fresh_info.exists:
-            if _restore_cache_from_backup(env, backup_dir):
-                if log:
-                    log("Steam 退出时删除了缓存，已从本次备份恢复")
-            fresh_info = cache.AppInfoCache.detect(env, wait=30.0)
-        fresh_info.require(env.root)
-        fresh = fresh_info.load_names()
-        repair_names = {
-            appid: want
-            for appid, want in names.items()
-            if appid not in diff.missing and (fresh.get(appid) or "") != want
-        }
-        changed = write_names(fresh, repair_names, state=state)
-        if changed:
-            save_names(fresh)
-            check = cache.compare_names(fresh_info.load_names(), repair_names)
+            closed = True
+        info = cache.AppInfoCache.detect(env)
+        if not info.exists and _restore_cache_from_backup(env, backup_dir):
+            info = cache.AppInfoCache.detect(env)
+        fresh = info.require(env.root).load_names()
+        result.cache_rebuilt |= fresh.kind != view.kind
+        pending = cache.compare_names(fresh, names)
+        targets = {appid: names[appid] for appid in pending.drifted}
+        files = [info.appinfo_path] if info.appinfo_path else fresh.shard_files_for(set(targets))
+        locked = [path for path in files if is_readonly(path)]
+        try:
+            for path in locked:
+                _set_readonly(path, False)
+            changed = write_names(fresh, targets, state=state, warnings=result.warnings)
+            if changed:
+                save_names(fresh)
+                state.save()
+            check = cache.compare_names(info.load_names(), names)
+            result.drifted = list(check.drifted)
+            result.verify_failed.extend(check.missing)
+            result.cache_ready = check.ok
+            result.repaired = len(set(changed) - set(check.drifted) - set(check.missing))
             if not check.ok:
-                raise ApplyError(
-                    "补写后仍有 %d 个名称未生效" % check.count
-                )
-        result.cache_ready = True
-        if fresh.kind != view.kind:
-            result.cache_rebuilt = True
-        result.repaired = len(changed)
-        if log:
-            log(f"已把 {len(changed)} 个中文名补写到 {fresh.kind.value} 缓存")
-        if restart:
-            steamenv.start_steam(env)
-            result.steam_restarted = True
+                result.warnings.append(f"补写后仍有 {check.count} 个名称未核实。")
+        finally:
+            for path in locked:
+                _set_readonly(path, True)
     except Exception as exc:
         result.drifted = list(diff.drifted)
+        result.verify_failed.extend(diff.missing)
         result.warnings.append(f"补写名称失败：{exc}")
-        if log:
-            log(f"补写名称失败：{exc}")
+    finally:
+        if restart and closed:
+            try:
+                steamenv.start_steam(env)
+                result.steam_restarted = True
+            except Exception as exc:
+                result.steam_restarted = False
+                result.cache_ready = False
+                result.warnings.append(f"重启 Steam 失败：{exc}")
 
 
 def verify(
@@ -773,10 +788,15 @@ def verify(
         return result
     if mode != "categories":
         expected = names_from_state(state, {g.appid for g in games})
-        view = cache_info.load_names()
+        try:
+            view = cache_info.load_names()
+        except Exception as exc:
+            result.cache_missing_after_restart = True
+            result.warnings.append(f"无法核对名称：{exc}")
+            return result
         diff = cache.compare_names(view, expected)
         result.drifted = list(diff.drifted)
-        result.verify_failed = list(diff.drifted)
+        result.verify_failed = list(diff.drifted) + diff.missing
         result.verified_names = len(expected) - len(diff.drifted) - len(diff.missing)
         installed = steamenv.installed_apps(env.root)
         for appid, zh in expected.items():
@@ -789,7 +809,14 @@ def verify(
                         result.verified_acfs += 1
                 except Exception:
                     pass
-    result.collections_verified = True
+    if mode != "names":
+        by_name = collections.scan_user_collections(collections.load_json_array(env.namespace_file))
+        result.collections_verified = all(
+            any(row["cid"] == cid and row["static"] for row in by_name.get(cat.casefold(), []))
+            for cat, ids in state.collection_ids.items() for cid in ids
+        )
+        if not result.collections_verified:
+            result.warnings.append("部分收藏集已不存在或类型已变化。")
     return result
 
 
@@ -799,14 +826,18 @@ def describe_result(res: ApplyResult, mode: str = "both") -> str:
     if mode != "categories":
         if res.names_applied:
             lines.append(f"已写入中文名 {res.names_applied} 个。")
+        elif res.verify_failed:
+            lines.append("本次未改写名称。")
         elif res.names_expected:
             lines.append("appinfo 中已是最新，无需改写名称。")
         else:
             lines.append("没有可写入的中文名。")
+    if res.verify_failed:
+        lines.append(f"有 {len(res.verify_failed)} 个名称未能写入或核实。")
     if mode != "names":
         lines.append(f"已更新收藏集 {res.collections_changed} 个。")
     if mode != "categories" and res.names_expected:
-        if res.cache_ready:
+        if res.cache_ready and not res.verify_failed and not res.repaired:
             lines.append(f"重启后核对：{res.names_expected} 个名称全部生效。")
         elif res.repaired:
             lines.append(f"Steam 重建缓存后已补写 {res.repaired} 个名称。")
@@ -817,7 +848,7 @@ def describe_result(res: ApplyResult, mode: str = "both") -> str:
                 f"其中 {len(res.drifted)} 个名称已被 Steam 重新下载覆盖"
                 "（Steam 会定期更新元数据，属正常现象）。"
             )
-        else:
+        elif not res.verify_failed and not res.warnings:
             lines.append("名称已写入，Steam 下次启动时生效。")
     if res.locked_shards:
         lines.append(f"已把 {res.locked_shards} 个 appinfo 文件设为只读，防止 Steam 覆盖。")
@@ -842,39 +873,34 @@ def _restore_files(
     state: State,
     backup_dir: Path,
     restore_state: bool = True,
+    mode: str = "both",
 ) -> int:
-    if not env.has_shards and is_readonly(env.appinfo):
-        _set_readonly(env.appinfo, False)
-    unlock_all_shards(env.shard_dir)
-    state.data["locked_shards"] = []
     restored = 0
-    shard_backup = backup_dir / "appinfo"
-    if shard_backup.is_dir():
-        if env.appinfo.is_file():
-            env.appinfo.unlink()
-        if env.shard_dir.exists():
-            shutil.rmtree(env.shard_dir)
-        shutil.copytree(shard_backup, env.shard_dir)
-        unlock_all_shards(env.shard_dir)
-        restored += len(list(env.shard_dir.glob("appinfo_*.vdf")))
-    else:
-        appinfo_candidates = [
-            backup_dir / "appinfo.vdf",
-            backup_dir / "appcache" / "appinfo.vdf",
-        ]
-        for c in appinfo_candidates:
-            if c.is_file():
-                _copy(c, env.appinfo)
+    if mode != "categories":
+        shard_backup = backup_dir / "appinfo"
+        mono = _find_backup_file(backup_dir, env, "appinfo.vdf", ["appcache", "steamapps"])
+        if mono:
+            dst = env.appinfo
+            if not dst.exists() and mono.parent.name == "steamapps":
+                dst = env.root / "steamapps" / mono.name
+            if is_readonly(dst):
+                _set_readonly(dst, False)
+            _copy(mono, dst)
+            restored += 1
+        if shard_backup.is_dir() and not mono:
+            # A backup may cover only part of the cache. Never delete other shards.
+            for src in shard_backup.glob("appinfo_*.vdf"):
+                dst = env.shard_dir / src.name
+                if is_readonly(dst):
+                    _set_readonly(dst, False)
+                _copy(src, dst)
                 restored += 1
-                # A monolithic file and the shard directory must not both be
-                # present; Steam may prefer either one depending on version.
-                if env.shard_dir.exists():
-                    shutil.rmtree(env.shard_dir)
-                break
     for name, dst in (
         ("cloud-storage-namespace-1.json", env.namespace_file),
         ("cloud-storage-namespaces.json", env.namespaces_file),
     ):
+        if mode == "names":
+            break
         src = _find_backup_file(
             backup_dir,
             env,
@@ -885,15 +911,22 @@ def _restore_files(
             _copy(src, dst)
             restored += 1
     acf_dir = backup_dir / "acf"
-    if acf_dir.is_dir():
+    if mode != "categories" and acf_dir.is_dir():
+        libraries = steamenv.library_folders(env.root)
         for acf in acf_dir.glob("appmanifest_*.acf"):
-            for lib in steamenv.library_folders(env.root):
+            for lib in libraries:
                 dst = lib / "steamapps" / acf.name
                 if dst.is_file():
                     _copy(acf, dst)
                     restored += 1
                     break
-    if restore_state:
+    if restore_state and (backup_dir / "state.json").is_file():
+        data = json.loads((backup_dir / "state.json").read_text(encoding="utf-8"))
+        restored_state = State.from_saved_data(data)
+        restored_state.data["settings"] = state.settings
+        state.data = restored_state.data
+        state.save()
+    elif restore_state:
         managed: dict[str, str] = {}
         collection_ids: dict[str, list[str]] = {}
         collection_owned: dict[str, list[str]] = {}
@@ -927,10 +960,22 @@ def _restore_files(
         state.data["collections"] = managed
         state.data["collection_ids"] = collection_ids
         state.data["collection_owned"] = collection_owned
+        state.data["locked_shards"] = [p.name for p in cache.readonly_shards(env.shard_dir)]
         for rec in state.apps.values():
             rec["applied"] = False
         state.save()
     return restored
+
+
+def full_backup_account(directory: Path) -> str | None:
+    try:
+        data = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+        if (isinstance(data, dict) and data.get("kind", "full") == "full"
+                and "managed_collections" in data and data.get("account")):
+            return str(data["account"])
+    except (OSError, ValueError):
+        pass
+    return None
 
 
 def restore_backup(
@@ -940,9 +985,29 @@ def restore_backup(
     restart: bool = False,
     log: Callable[[str], None] | None = None,
 ) -> None:
-    if steamenv.steam_running():
+    if full_backup_account(backup_dir) != env.account:
+        raise ApplyError("请选择当前账号的完整备份")
+    mono = _find_backup_file(backup_dir, env, "appinfo.vdf", ["appcache", "steamapps"])
+    if mono:
+        appinfo.AppInfo.load(mono)
+    elif ShardSet.load(backup_dir / "appinfo").warnings:
+        raise ApplyError("备份包含无法读取的分片")
+    current = cache.AppInfoCache.detect(env)
+    if current.exists and bool(mono) != (current.kind == cache.CacheKind.MONOLITHIC):
+        raise ApplyError("备份与当前 Steam 缓存格式不一致")
+    safety = backup(env, state, steamenv.installed_apps(env.root))
+    previous = deepcopy(state.data)
+    running = steamenv.steam_running()
+    if running:
         steamenv.close_steam(env, log=log)
-    count = _restore_files(env, state, backup_dir, restore_state=True)
+    try:
+        count = _restore_files(env, state, backup_dir, restore_state=True)
+    except Exception:
+        state.data = previous
+        _restore_files(env, state, safety, restore_state=False)
+        if running:
+            steamenv.start_steam(env)
+        raise
     if log:
         log(f"已从 {backup_dir} 还原 {count} 个文件")
         log(
@@ -962,16 +1027,17 @@ def autofix(
     log: Callable[[str], None] | None = None,
 ) -> ApplyResult:
     """Re-apply names whose current appinfo value no longer matches state."""
-    if steamenv.steam_running():
-        if log:
-            log("检测到 Steam 正在运行，自动关闭以修复 ...")
-        steamenv.close_steam(env, log=log)
-    return apply_changes(
-        env,
-        state,
-        games,
-        selected=None,
-        restart=restart,
-        lock_appinfo=lock_appinfo,
-        log=log,
-    )
+    expected = names_from_state(state, {g.appid for g in games})
+    if not expected:
+        return ApplyResult()
+    diff = cache.compare_names(cache.AppInfoCache.detect(env).require(env.root).load_names(), expected)
+    result = ApplyResult()
+    if diff.drifted:
+        result = apply_changes(
+            env, state, games, selected=set(diff.drifted), restart=restart,
+            lock_appinfo=lock_appinfo, log=log, mode="names",
+        )
+    if diff.missing:
+        result.verify_failed.extend(diff.missing)
+        result.warnings.append(f"缓存中未找到 {len(diff.missing)} 个已应用的游戏，已跳过。")
+    return result

@@ -9,6 +9,7 @@ with the live cache, and can write the missing names back.
 
 from __future__ import annotations
 
+from copy import deepcopy
 import json
 import re
 import shutil
@@ -43,9 +44,11 @@ class DriftReport:
 
     @property
     def present(self) -> bool:
-        return self.cache_kind != "missing"
+        return self.cache_kind in ("monolithic", "shards")
 
     def summary(self) -> str:
+        if self.cache_kind == "unreadable":
+            return "名称守护：无法读取 appinfo 缓存，未完成核对"
         if not self.present:
             return "名称守护：未找到 appinfo 缓存（Steam 可能正在启动或重建）"
         parts = [
@@ -165,27 +168,25 @@ def scan_drift(
     diff = cache.compare_names(view, expected)
     report.drifted = diff.drifted
     report.missing = diff.missing
+    report.checked -= len(diff.missing)
     recent = recent_refresh_appids(env)
     report.recent_refreshes = recent
     report.refreshed_drifted = sorted(a for a in diff.drifted if a in recent)
     return report
 
 
-def _backup_shards(shard_dir: Path, files: list[Path], env: steamenv.SteamEnv) -> Path | None:
+def _backup_files(files: list[Path], env: steamenv.SteamEnv) -> Path | None:
     if not files:
         return None
     root = apply.BACKUP_ROOT
     root.mkdir(parents=True, exist_ok=True)
     dest = steamenv.backup_dir(root)
-    target = dest / "appinfo"
+    target = dest / ("appinfo" if env.has_shards and files[0] != env.appinfo else "appcache")
     target.mkdir(parents=True, exist_ok=True)
     copied: list[str] = []
     for path in files:
-        try:
-            shutil.copy2(path, target / path.name)
-            copied.append(path.name)
-        except OSError:
-            continue
+        shutil.copy2(path, target / path.name)
+        copied.append(path.name)
     (dest / "manifest.json").write_text(
         json.dumps(
             {
@@ -193,7 +194,7 @@ def _backup_shards(shard_dir: Path, files: list[Path], env: steamenv.SteamEnv) -
                 "kind": "guard",
                 "steam_root": str(env.root),
                 "account": env.account,
-                "files": [f"appinfo/{name}" for name in copied],
+                "files": [f"{target.name}/{name}" for name in copied],
             },
             ensure_ascii=False,
             indent=2,
@@ -215,107 +216,94 @@ def repair_drift(
 ) -> RepairResult:
     """Write back names that Steam replaced, optionally locking the shards.
 
-    By default the repair only writes the files; Steam picks the names up on its
-    next start.  With ``allow_close`` the cache is written while Steam is closed
-    (more reliable), and Steam is restarted afterwards when ``restart`` is set.
+    If Steam is running, defer the write unless ``allow_close`` is set.
     """
     result = RepairResult()
     report = report or scan_drift(env, state)
     if not report.present:
-        result.warnings.append("未找到 appinfo 缓存，跳过了名称回写")
+        result.warnings.append(report.summary())
+        result.failed = list(report.drifted)
         if log:
             log(result.warnings[-1])
         return result
     expected = apply.names_from_state(state)
     targets = {appid: expected[appid] for appid in report.drifted if appid in expected}
-    if not targets and not lock:
+    if not targets and (not lock or not expected):
         return result
 
-    was_running = steamenv.steam_running()
-    if was_running and allow_close:
+    previous = deepcopy(state.data)
+    if steamenv.steam_running():
+        if not allow_close:
+            result.need_close = True
+            result.failed = list(targets)
+            return result
+        # Shutdown can remove the entire cache. Keep an independent full copy
+        # before asking the client to exit, then back up the edited files too.
+        safety = apply.backup(env, state, steamenv.installed_apps(env.root))
         try:
-            if log:
-                log("Steam 正在运行，关闭后回写名称 ...")
             steamenv.close_steam(env, log=log)
             result.steam_closed = True
         except Exception as exc:
+            result.need_close = True
+            result.failed = list(targets)
             result.warnings.append(f"关闭 Steam 失败：{exc}")
-            if log:
-                log(result.warnings[-1])
-            allow_close = False
+            return result
 
-    info = cache.AppInfoCache.detect(env, wait=10.0)
-    if not info.exists:
-        result.warnings.append("Steam 退出后 appinfo 缓存消失，稍后再试")
-        if log:
-            log(result.warnings[-1])
+    files: list[Path] = []
+    keep_locked: list[Path] = []
+    try:
+        info = cache.AppInfoCache.detect(env)
+        if result.steam_closed and not info.exists:
+            apply._restore_cache_from_backup(env, safety)
+            info = cache.AppInfoCache.detect(env)
+        view = info.require(env.root).load_names()
+        diff = cache.compare_names(view, targets)
+        result.failed = list(diff.missing)
+        pending = {appid: targets[appid] for appid in diff.drifted}
+        if pending:
+            files = [info.appinfo_path] if info.appinfo_path else view.shard_files_for(set(pending))
+            result.backup = _backup_files(files, env)
+            keep_locked = [path for path in files if apply.is_readonly(path)]
+            for path in keep_locked:
+                apply._set_readonly(path, False)
+            changed = apply.write_names(view, pending, state=state, warnings=result.warnings)
+            if changed:
+                apply.save_names(view)
+            check = cache.compare_names(info.load_names(), pending)
+            if not check.ok:
+                raise apply.ApplyError(f"回写后仍有 {check.count} 个名称未生效")
+            result.repaired = len(changed)
+            for appid in changed:
+                state.set_app(appid, applied=True, applied_at=now_ts())
+        if lock:
+            result.locked = apply.lock_written_shards(view, list(targets or expected), state)
+        state.save()
+    except Exception as exc:
+        state.data = previous
+        result.repaired = result.locked = 0
+        result.failed = list(targets or expected)
+        result.warnings.append(f"回写失败：{exc}")
+        if result.backup:
+            try:
+                apply._restore_files(env, state, result.backup, restore_state=False, mode="names")
+            except Exception as rollback:
+                result.warnings.append(f"回滚失败：{rollback}，备份位于 {result.backup}")
+    finally:
+        for path in keep_locked:
+            try:
+                apply._set_readonly(path, True)
+            except OSError as exc:
+                result.warnings.append(f"恢复只读属性失败：{exc}")
         if result.steam_closed and restart:
             try:
                 steamenv.start_steam(env)
                 result.steam_restarted = True
-            except Exception:
-                pass
-        return result
-
-    view = info.load_names()
-    files = view.shard_files_for(set(targets)) if targets else []
-    keep_locked = [path for path in files if apply.is_readonly(path)]
-    if targets:
-        # A shard may still be read-only from an earlier lock; unlock it before
-        # writing and restore the lock afterwards.
-        for path in files:
-            apply._set_readonly(path, False)
-        result.backup = _backup_shards(info.shard_dir, files, env) if info.shard_dir else None
-        changed = apply.write_names(view, targets, state=state, warnings=result.warnings, labels=None)
-
-        def _save() -> None:
-            apply.save_names(view)
-
-        try:
-            apply._retry_write(_save)
-        except Exception as exc:
-            for path in keep_locked:
-                apply._set_readonly(path, True)
-            result.need_close = steamenv.steam_running()
-            result.warnings.append(f"回写失败：{exc}")
-            if log:
-                log(f"回写失败：{exc}")
-            if result.steam_closed and restart:
-                try:
-                    steamenv.start_steam(env)
-                    result.steam_restarted = True
-                except Exception:
-                    pass
-            return result
-
-        check = cache.compare_names(info.load_names(), targets)
-        if check.drifted:
-            result.failed = list(check.drifted)
-            result.warnings.append(
-                "回写后仍有 %d 个名称未生效（Steam 可能正在写缓存）" % len(check.drifted)
-            )
-        result.repaired = len(changed)
-        for appid in targets:
-            state.set_app(appid, applied=True, applied_at=now_ts())
-
-    if lock:
-        result.locked = apply.lock_written_shards(
-            view, list(targets) or list(expected), state
-        )
-    else:
-        for path in keep_locked:
-            if path.is_file():
-                apply._set_readonly(path, True)
-
-    state.save()
-    if result.steam_closed and restart:
-        try:
-            steamenv.start_steam(env)
-            result.steam_restarted = True
-        except Exception as exc:
-            result.warnings.append(f"重新启动 Steam 失败：{exc}")
+            except Exception as exc:
+                result.warnings.append(f"重新启动 Steam 失败：{exc}")
     if log:
         log(result.summary())
+        for warning in result.warnings:
+            log(warning)
     return result
 
 
@@ -359,5 +347,7 @@ def unlock_shards(env: steamenv.SteamEnv, state: State | None = None) -> int:
 
 def lock_state(env: steamenv.SteamEnv) -> tuple[int, int]:
     """(locked files, total shard files)."""
+    if env.appinfo.is_file():
+        return int(apply.is_readonly(env.appinfo)), 1
     total = len(list(env.shard_dir.glob("appinfo_*.vdf"))) if env.shard_dir.is_dir() else 0
     return len(cache.readonly_shards(env.shard_dir)), total

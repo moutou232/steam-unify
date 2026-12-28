@@ -260,17 +260,14 @@ class ShardFile:
             offset += len(blob)
         header = bytearray(self.raw_header)
         struct.pack_into("<I", header, 32, offset)
-        index_blob = b"".join(index_parts) + self.key_raw
+        index_blob = self.index_prefix + b"".join(index_parts) + self.index_suffix + self.key_raw
         index_crc = zlib.crc32(index_blob) & 0xFFFFFFFF
         struct.pack_into("<I", header, 36, index_crc)
         header_crc = zlib.crc32(bytes(header[:40])) & 0xFFFFFFFF
         struct.pack_into("<I", header, 40, header_crc)
         out = (
             bytes(header)
-            + self.index_prefix
-            + b"".join(index_parts)
-            + self.index_suffix
-            + self.key_raw
+            + index_blob
             + b"".join(blob_parts)
         )
         # Self-check: the rebuilt shard must parse and keep the same appids.

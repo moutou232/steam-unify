@@ -27,8 +27,7 @@ class ActionResult:
 
 
 def _backup(ctx) -> Path:
-    root = apply.BACKUP_ROOT / ("collections-" + time.strftime("%Y%m%d-%H%M%S"))
-    root.mkdir(parents=True, exist_ok=True)
+    root = steamenv.backup_dir(apply.BACKUP_ROOT, prefix="collections-")
     for src, name in ((ctx.env.namespace_file, "cloud-storage-namespace-1.json"),
                       (ctx.env.namespaces_file, "cloud-storage-namespaces.json"),
                       (paths.data_dir() / "state.json", "state.json")):
@@ -87,6 +86,7 @@ def _run(ctx, mutate, *, log: Callable | None = None, restart: bool = True) -> A
     try:
         namespace = collections.load_json_array(ctx.env.namespace_file)
         result = mutate(namespace)
+        result.backup = backup
         collections.write_json_array(ctx.env.namespace_file, namespace)
         collections.update_namespaces_version(
             ctx.env.namespaces_file, 1, collections.max_version(namespace)
@@ -116,7 +116,7 @@ def _run(ctx, mutate, *, log: Callable | None = None, restart: bool = True) -> A
 def _touch(record: dict, version: int, value: dict, now: int) -> None:
     value["name"] = str(value.get("name") or "")
     value["added"] = sorted({int(x) for x in value.get("added", []) if str(x).lstrip("-").isdigit() and int(x) > 0})
-    value["removed"] = []
+    value.setdefault("removed", [])
     record["value"] = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
     record["timestamp"] = now
     record["version"] = str(version)
@@ -158,10 +158,10 @@ def add_games(ctx, name: str, appids: list[int], *, log=None, restart=True) -> A
         changed = 0
         for _key, rec, value in found:
             current = {int(x) for x in value.get("added", []) if str(x).lstrip("-").isdigit()}
-            if target <= current:
+            if target <= current and not target.intersection(map(int, value.get("removed", []))):
                 continue
             value["added"] = sorted(current | target)
-            value["removed"] = []
+            value["removed"] = [x for x in value.get("removed", []) if int(x) not in target]
             version += 1
             _touch(rec, version, value, now)
             changed += 1
@@ -187,7 +187,7 @@ def remove_games(ctx, name: str, appids: list[int], *, log=None, restart=True) -
             if new == current:
                 continue
             value["added"] = sorted(new)
-            value["removed"] = []
+            value["removed"] = sorted({int(x) for x in value.get("removed", [])} | (current - new))
             version += 1
             _touch(rec, version, value, now)
             changed += 1
@@ -239,6 +239,11 @@ def delete_collection(ctx, name: str, *, log=None, restart=True) -> ActionResult
 
 def restore_backup(ctx, backup_dir: Path, *, log=None, restart=True) -> ActionResult:
     backup_dir = Path(backup_dir)
+    manifest = backup_dir / "manifest.json"
+    if manifest.is_file():
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        if str(data.get("account")) != ctx.env.account:
+            raise ActionError("该收藏集备份与当前 Steam 账号不一致")
     source_ns = backup_dir / "cloud-storage-namespace-1.json"
     source_versions = backup_dir / "cloud-storage-namespaces.json"
     if not source_ns.is_file():

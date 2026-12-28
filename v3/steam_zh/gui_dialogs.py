@@ -20,13 +20,16 @@ from . import (
     category_state,
     guard,
     providers,
+    translate,
     scoring,
     service,
     ui_widgets,
+    ui_theme as T,
+    ui_art,
 )
-from .state import APP_VERSION, State
-from .translate import probe
+from .state import APP_VERSION, State, stage_name
 from .ui_components import RoundedSurface, ToggleSwitch
+from .ui_sidebar import Action
 from .ui_anim import set_motion_mode
 
 APP_TITLE = f"Steam 统译 v{APP_VERSION} (Steam Unify)"
@@ -52,23 +55,26 @@ def about_lines(first_run: bool = False) -> list[str]:
         lines += [
             "",
             "使用提示：",
-            "1. 点“自动翻译”，再点“应用全部名称”写入 Steam；",
+            "1. 点“自动翻译”，再点“应用名称 → 应用全部名称”写入 Steam；",
             "2. 若名字被 Steam 更新覆盖，用“工具 → 检查名称覆盖”回写；",
             "3. 设置里已默认开启只读锁定，可防止中文名被覆盖。",
         ]
     return lines
+
+
 BG = ui_widgets.BG
 PANEL = ui_widgets.PANEL
 PANEL2 = ui_widgets.PANEL2
 FG = ui_widgets.FG
 MUTED = ui_widgets.MUTED
 ACCENT = ui_widgets.ACCENT
-GREEN = "#a4d007"
-ORANGE = "#e5a00d"
-RED = "#d94126"
+GREEN = T.SUCCESS
+ORANGE = T.WARNING
+RED = T.DANGER
 CATEGORY_COLORS = ui_widgets.CATEGORY_COLORS
 
 SOURCE_LABEL = {
+    **providers.LABELS,
     "official": "官方",
     "dictionary": "词典",
     "steam": "商店",
@@ -80,9 +86,29 @@ SOURCE_LABEL = {
 }
 
 STATUS_FILTERS = [
-    "全部", "已翻译", "待翻译", "待复原", "已复原", "已跳过", "未分类", "机翻", "官方/词典",
-    "手动", "已应用", "已安装", "已拥有",
+    "全部",
+    "已翻译",
+    "待翻译",
+    "待复原",
+    "已复原",
+    "已跳过",
+    "已分类",
+    "未分类",
+    "机翻",
+    "官方/词典",
+    "手动",
+    "已应用",
+    "已安装",
+    "已拥有",
 ]
+
+
+def _center(dialog, parent):
+    dialog.update_idletasks()
+    w, h = dialog.winfo_reqwidth(), dialog.winfo_reqheight()
+    x = parent.winfo_rootx() + (parent.winfo_width() - w) // 2
+    y = parent.winfo_rooty() + (parent.winfo_height() - h) // 2
+    dialog.geometry(f"{w}x{h}+{max(0, x)}+{max(0, y)}")
 
 
 class NameEditDialog(tk.Toplevel):
@@ -96,55 +122,77 @@ class NameEditDialog(tk.Toplevel):
         self.resizable(False, False)
         self.transient(app.root)
         self.grab_set()
-        pad = {"padx": 12, "pady": 6}
+        self.bind("<Escape>", lambda e: self.destroy())
+        self.bind("<Return>", lambda e: self.save())
+        content = tk.Frame(self, bg=BG)
+        content.pack(fill="both", expand=True, padx=24, pady=22)
+        tk.Label(content, text="编辑中文名", font=(T.FONT, -21, "bold"), bg=BG, fg=FG).pack(anchor="w")
+        head = tk.Frame(content, bg=PANEL)
+        head.pack(fill="x", pady=18)
+        self.cover = app.table.covers.get(game.appid, 116, 56)
+        if self.cover:
+            tk.Label(head, image=self.cover, bg=PANEL).pack(side="left", padx=12, pady=12)
+        title = record.get("orig_name") or game.name
         tk.Label(
-            self, text=record.get("orig_name") or game.name, bg=BG, fg=FG,
-            font=("Microsoft YaHei UI", 11, "bold"), wraplength=520, justify="left",
-        ).grid(row=0, column=0, columnspan=2, sticky="w", **pad)
-        tk.Label(
-            self, text=f"AppID {game.appid}  ·  类型 {game.type}", bg=BG, fg=MUTED
-        ).grid(row=1, column=0, columnspan=2, sticky="w", **pad)
-        tk.Label(self, text="中文名", bg=BG, fg=FG).grid(row=2, column=0, sticky="w", **pad)
-        self.name_var = tk.StringVar(value=str(record.get("zh_name") or ""))
-        entry = tk.Entry(
-            self, textvariable=self.name_var, width=44, bg=PANEL2, fg=FG,
-            insertbackground=FG, relief="flat",
-        )
-        entry.grid(row=2, column=1, sticky="we", **pad)
-        entry.focus_set()
-        self.lock_var = tk.BooleanVar(value=bool(record.get("locked")))
-        tk.Checkbutton(
-            self, text="锁定中文名（自动翻译不覆盖）", variable=self.lock_var,
-            bg=BG, fg=FG, selectcolor=PANEL2, activebackground=BG, activeforeground=FG,
-        ).grid(row=3, column=0, columnspan=2, sticky="w", **pad)
+            head,
+            text=title,
+            font=(T.FONT, -15, "bold"),
+            wraplength=350,
+            justify="left",
+            bg=PANEL,
+            fg=FG,
+        ).pack(anchor="w", padx=10, pady=(15, 3))
         src = str(record.get("source") or "")
-        info = f"来源：{SOURCE_LABEL.get(src, src or '待翻译')}"
-        if record.get("detail"):
-            info += f"  ·  {record['detail']}"
-        tk.Label(self, text=info, bg=BG, fg=MUTED, wraplength=520, justify="left").grid(
-            row=4, column=0, columnspan=2, sticky="w", **pad
-        )
+        tk.Label(
+            head,
+            text=f"AppID  {game.appid}    ·    {SOURCE_LABEL.get(src, src)}",
+            font=(T.FONT, -12),
+            bg=PANEL,
+            fg=MUTED,
+        ).pack(anchor="w", padx=10, pady=(0, 14))
+        self.name_var = tk.StringVar(value=str(record.get("zh_name") or ""))
+        entry = ttk.Entry(content, textvariable=self.name_var, width=49, font=(T.FONT, -16))
+        entry.pack(fill="x", ipady=4)
+        entry.focus_set()
+        entry.selection_range(0, "end")
+        self.lock_var = tk.BooleanVar(value=bool(record.get("locked")))
+        lock = tk.Frame(content, bg=BG)
+        lock.pack(fill="x", pady=(18, 10))
+        ToggleSwitch(lock, self.lock_var).pack(side="left")
+        tk.Label(lock, text="锁定中文名", font=(T.FONT, -14), bg=BG, fg=FG).pack(side="left", padx=9)
         if record.get("error"):
-            tk.Label(self, text=record["error"], bg=BG, fg=ORANGE, wraplength=520).grid(
-                row=5, column=0, columnspan=2, sticky="w", **pad
-            )
-        btns = tk.Frame(self, bg=BG)
-        btns.grid(row=6, column=0, columnspan=2, sticky="e", pady=(12, 14), padx=12)
-        ttk.Button(btns, text="取消", command=self.destroy).pack(side="left", padx=4)
-        ttk.Button(btns, text="保存", style="Accent.TButton", command=self.save).pack(
-            side="left", padx=4
-        )
+            tk.Label(content, text=record["error"], wraplength=460, bg=BG, fg=ORANGE).pack(anchor="w")
+        tk.Label(
+            content,
+            text="保存在本地，点击「应用名称」后才会写入 Steam。",
+            font=(T.FONT, -13),
+            bg=BG,
+            fg=MUTED,
+        ).pack(anchor="w")
+        buttons = tk.Frame(content, bg=BG)
+        buttons.pack(fill="x", pady=(20, 0))
+        Action(buttons, "保存译名", self.save, primary=True).pack(side="right")
+        Action(buttons, "取消", self.destroy).pack(side="right", padx=8)
+        _center(self, app.root)
 
     def save(self) -> None:
         rec = self.record
         name = self.name_var.get().strip()
         old_name = str(rec.get("zh_name") or "")
-        rec["zh_name"] = name
+        stage_name(rec, name)
         if name and name != old_name:
             rec["source"] = "manual"
+            rec["name_selected_source"] = "manual"
+            rec["name_selected_by"] = "manual"
+            rec["source_url"] = ""
+            rec["name_confidence"] = 1.0
             rec["detail"] = "手动修改"
             rec["translated_at"] = int(time.time())
         elif not name:
+            rec["name_selected_source"] = ""
+            rec["name_selected_by"] = ""
+            rec["source_url"] = ""
+            rec["name_confidence"] = 0.0
             rec["source"] = ""
             rec["detail"] = ""
         rec["locked"] = bool(self.lock_var.get())
@@ -152,6 +200,8 @@ class NameEditDialog(tk.Toplevel):
         if self.app.ctx:
             self.app.ctx.state.save()
         self.app.refresh_table()
+        self.app.refresh_sidebar()
+        self.app.refresh_inspector()
         self.app.log(f"已修改 {self.game.name} → {name or '(空)'}")
         self.destroy()
 
@@ -176,11 +226,18 @@ class CategoryPickerDialog(tk.Toplevel):
         head = tk.Frame(self, bg=PANEL)
         head.pack(fill="x")
         tk.Label(
-            head, text=record.get("orig_name") or game.name, bg=PANEL, fg=FG,
-            font=("Microsoft YaHei UI", 12, "bold"), anchor="w",
+            head,
+            text=record.get("orig_name") or game.name,
+            bg=PANEL,
+            fg=FG,
+            font=("Microsoft YaHei UI", 12, "bold"),
+            anchor="w",
         ).pack(side="left", padx=14, pady=10)
         tk.Label(
-            head, text="最多 3 个分类，第一个为主分类", bg=PANEL, fg=MUTED,
+            head,
+            text="最多 3 个分类，第一个为主分类",
+            bg=PANEL,
+            fg=MUTED,
         ).pack(side="right", padx=14)
 
         body = tk.Frame(self, bg=BG)
@@ -189,8 +246,14 @@ class CategoryPickerDialog(tk.Toplevel):
         sel_row = tk.Frame(body, bg=BG)
         sel_row.pack(fill="x", pady=(4, 8))
         self.sel_list = tk.Listbox(
-            sel_row, height=4, bg=PANEL2, fg=FG, relief="flat",
-            selectbackground="#2f5c7a", activestyle="none", exportselection=False,
+            sel_row,
+            height=4,
+            bg=PANEL2,
+            fg=FG,
+            relief="flat",
+            selectbackground="#2f5c7a",
+            activestyle="none",
+            exportselection=False,
         )
         self.sel_list.pack(side="left", fill="x", expand=True)
         sel_btns = tk.Frame(sel_row, bg=BG)
@@ -203,8 +266,12 @@ class CategoryPickerDialog(tk.Toplevel):
         self.search_var = tk.StringVar()
         self.search_var.trace_add("write", lambda *_: self._filter_checks())
         tk.Entry(
-            body, textvariable=self.search_var, bg=PANEL2, fg=FG,
-            insertbackground=FG, relief="flat",
+            body,
+            textvariable=self.search_var,
+            bg=PANEL2,
+            fg=FG,
+            insertbackground=FG,
+            relief="flat",
         ).pack(fill="x", pady=(3, 8), ipady=4)
 
         checks = tk.Frame(body, bg=BG)
@@ -213,9 +280,16 @@ class CategoryPickerDialog(tk.Toplevel):
             var = tk.BooleanVar(value=cat in self.selected)
             self.vars[cat] = var
             cb = tk.Checkbutton(
-                checks, text=cat, variable=var, command=lambda c=cat: self._on_check(c),
-                bg=BG, fg=FG, selectcolor=PANEL2, activebackground=BG,
-                activeforeground=FG, anchor="w",
+                checks,
+                text=cat,
+                variable=var,
+                command=lambda c=cat: self._on_check(c),
+                bg=BG,
+                fg=FG,
+                selectcolor=PANEL2,
+                activebackground=BG,
+                activeforeground=FG,
+                anchor="w",
             )
             cb.grid(row=i // 2, column=i % 2, sticky="w", padx=4, pady=2)
             self.check_buttons.append((cat, cb))
@@ -224,15 +298,25 @@ class CategoryPickerDialog(tk.Toplevel):
         rec_row.pack(fill="x", pady=(8, 4))
         self.rec_var = tk.StringVar(value="正在计算推荐 ...")
         tk.Label(
-            rec_row, textvariable=self.rec_var, bg=BG, fg=ACCENT,
-            wraplength=520, justify="left",
+            rec_row,
+            textvariable=self.rec_var,
+            bg=BG,
+            fg=ACCENT,
+            wraplength=520,
+            justify="left",
         ).pack(side="left", fill="x", expand=True)
         ttk.Button(rec_row, text="填入推荐", command=self._use_recommendation).pack(side="right")
 
         self.lock_var = tk.BooleanVar(value=True)
         tk.Checkbutton(
-            body, text="锁定分类（自动分类不覆盖）", variable=self.lock_var,
-            bg=BG, fg=FG, selectcolor=PANEL2, activebackground=BG, activeforeground=FG,
+            body,
+            text="锁定分类（自动分类不覆盖）",
+            variable=self.lock_var,
+            bg=BG,
+            fg=FG,
+            selectcolor=PANEL2,
+            activebackground=BG,
+            activeforeground=FG,
         ).pack(anchor="w", pady=(4, 0))
 
         btns = tk.Frame(self, bg=BG)
@@ -304,9 +388,7 @@ class CategoryPickerDialog(tk.Toplevel):
             return
         self.recommendation = res
         bits = [f"{cat}({res.scores.get(cat, 0):.1f})" for cat in res.categories]
-        reasons = "；".join(
-            f"{c}: {'/'.join(r[:2])}" for c, r in list(res.reasons.items())[:3]
-        )
+        reasons = "；".join(f"{c}: {'/'.join(r[:2])}" for c, r in list(res.reasons.items())[:3])
         self.rec_var.set("推荐：" + "、".join(bits) + ("\n" + reasons if reasons else ""))
 
     def _use_recommendation(self) -> None:
@@ -325,6 +407,7 @@ class CategoryPickerDialog(tk.Toplevel):
             self.app.ctx.state.save()
         self.app.refresh_table()
         self.app.refresh_sidebar()
+        self.app.last_batch_snapshot = None
         self.app.log(f"已设置 {self.game.name} 分类：{' / '.join(cats) or '未分类'}")
         self.destroy()
 
@@ -347,10 +430,13 @@ class BatchCategoryDialog(tk.Toplevel):
         head = tk.Frame(self, bg=PANEL)
         head.pack(fill="x")
         tk.Label(
-            head, text=f"批量分类 · {len(self.appids)} 个游戏", bg=PANEL, fg=FG,
+            head,
+            text=f"本地批量分类 · {len(self.appids)} 个游戏",
+            bg=PANEL,
+            fg=FG,
             font=("Microsoft YaHei UI", 12, "bold"),
         ).pack(side="left", padx=14, pady=10)
-        tk.Label(head, text="最多 3 个目标分类", bg=PANEL, fg=MUTED).pack(
+        tk.Label(head, text="最多 3 个分类，不更改 Steam 收藏集", bg=PANEL, fg=MUTED).pack(
             side="right", padx=14
         )
 
@@ -362,9 +448,16 @@ class BatchCategoryDialog(tk.Toplevel):
         self.mode_var = tk.StringVar(value=mode)
         for value, label in (("append", "追加"), ("replace", "替换"), ("remove", "移除")):
             tk.Radiobutton(
-                mode_row, text=label, value=value, variable=self.mode_var,
-                bg=BG, fg=FG, selectcolor=PANEL2, activebackground=BG,
-                activeforeground=FG, command=self._refresh,
+                mode_row,
+                text=label,
+                value=value,
+                variable=self.mode_var,
+                bg=BG,
+                fg=FG,
+                selectcolor=PANEL2,
+                activebackground=BG,
+                activeforeground=FG,
+                command=self._refresh,
             ).pack(side="left", padx=(10, 2))
 
         tk.Label(body, text="目标分类", bg=BG, fg=FG).pack(anchor="w")
@@ -374,29 +467,49 @@ class BatchCategoryDialog(tk.Toplevel):
             var = tk.BooleanVar(value=False)
             self.vars[cat] = var
             tk.Checkbutton(
-                checks, text=cat, variable=var, command=lambda c=cat: self._on_check(c),
-                bg=BG, fg=FG, selectcolor=PANEL2, activebackground=BG,
-                activeforeground=FG, anchor="w",
+                checks,
+                text=cat,
+                variable=var,
+                command=lambda c=cat: self._on_check(c),
+                bg=BG,
+                fg=FG,
+                selectcolor=PANEL2,
+                activebackground=BG,
+                activeforeground=FG,
+                anchor="w",
             ).grid(row=i // 3, column=i % 3, sticky="w", padx=3, pady=2)
 
         tk.Label(body, text="预览", bg=BG, fg=FG).pack(anchor="w", pady=(6, 0))
         self.preview_var = tk.StringVar(value="")
         tk.Label(
-            body, textvariable=self.preview_var, bg=PANEL, fg=MUTED,
-            justify="left", anchor="nw", wraplength=640, padx=10, pady=8,
+            body,
+            textvariable=self.preview_var,
+            bg=PANEL,
+            fg=MUTED,
+            justify="left",
+            anchor="nw",
+            wraplength=640,
+            padx=10,
+            pady=8,
         ).pack(fill="x", pady=4)
 
         self.trunc_var = tk.StringVar(value="")
         tk.Label(
-            body, textvariable=self.trunc_var, bg=BG, fg=ORANGE,
-            justify="left", anchor="nw", wraplength=640,
+            body,
+            textvariable=self.trunc_var,
+            bg=BG,
+            fg=ORANGE,
+            justify="left",
+            anchor="nw",
+            wraplength=640,
         ).pack(fill="x")
 
         btns = tk.Frame(self, bg=BG)
         btns.pack(fill="x", padx=14, pady=(0, 12))
         ttk.Button(btns, text="取消", command=self.destroy).pack(side="right", padx=4)
-        ttk.Button(btns, text="应用批量分类", style="Accent.TButton",
-                   command=self.apply).pack(side="right", padx=4)
+        ttk.Button(btns, text="应用批量分类", style="Accent.TButton", command=self.apply).pack(
+            side="right", padx=4
+        )
         self._refresh()
 
     def _on_check(self, cat: str) -> None:
@@ -459,7 +572,11 @@ class BatchCategoryDialog(tk.Toplevel):
         if not messagebox.askyesno(
             "确认批量分类",
             f"将修改 {len(preview.changed)} 个游戏（共选中 {len(self.appids)} 个）。\n"
-            + (f"有 {len(preview.truncated)} 个游戏超过 3 个分类，将截断。\n" if preview.truncated else "")
+            + (
+                f"有 {len(preview.truncated)} 个游戏超过 3 个分类，将截断。\n"
+                if preview.truncated
+                else ""
+            )
             + "继续？",
             parent=self,
         ):
@@ -469,15 +586,13 @@ class BatchCategoryDialog(tk.Toplevel):
         self.app._update_undo_button()
         self.app.refresh_table()
         self.app.refresh_sidebar()
-        self.app.log(
-            f"批量分类完成：修改 {len(preview.changed)} 个，截断 {len(preview.truncated)} 个"
-        )
+        self.app.log(f"批量分类完成：修改 {len(preview.changed)} 个，截断 {len(preview.truncated)} 个")
         self.destroy()
 
 
 class SourcePriorityDialog(tk.Toplevel):
-    def __init__(self, app, order: list[str], on_save):
-        super().__init__(app.root)
+    def __init__(self, app, order: list[str], on_save, parent=None):
+        super().__init__(parent or app.root)
         self.app = app
         self.on_save = on_save
         self.order = providers.normalize_priority_order(order)
@@ -485,21 +600,36 @@ class SourcePriorityDialog(tk.Toplevel):
         self.configure(bg=BG)
         self.geometry("560x500")
         self.minsize(500, 420)
-        self.transient(app.root)
+        self.transient(self.master)
         self.grab_set()
         tk.Label(
-            self, text="手动选择（始终最高，不可调整）", bg=PANEL, fg=GREEN,
-            anchor="w", padx=14, pady=8,
+            self,
+            text="手动选择（始终最高，不可调整）",
+            bg=PANEL,
+            fg=GREEN,
+            anchor="w",
+            padx=14,
+            pady=8,
         ).pack(fill="x")
         tk.Label(
-            self, text="靠前的来源有结果时优先使用；没有结果时自动使用下一个。",
-            bg=BG, fg=MUTED, anchor="w", padx=14, pady=4,
+            self,
+            text="靠前的来源有结果时优先使用；没有结果时自动使用下一个。",
+            bg=BG,
+            fg=MUTED,
+            anchor="w",
+            padx=14,
+            pady=4,
         ).pack(fill="x")
         body = tk.Frame(self, bg=BG)
         body.pack(fill="both", expand=True, padx=14, pady=4)
         self.lb = tk.Listbox(
-            body, bg=PANEL2, fg=FG, selectbackground="#2a475e",
-            selectforeground="#ffffff", relief="flat", activestyle="none",
+            body,
+            bg=PANEL2,
+            fg=FG,
+            selectbackground="#2a475e",
+            selectforeground="#ffffff",
+            relief="flat",
+            activestyle="none",
             font=("Microsoft YaHei UI", 10),
         )
         self.lb.pack(side="left", fill="both", expand=True)
@@ -513,17 +643,25 @@ class SourcePriorityDialog(tk.Toplevel):
         ttk.Button(buttons, text="上移", command=lambda: self._move(-1)).pack(side="left", padx=3)
         ttk.Button(buttons, text="下移", command=lambda: self._move(1)).pack(side="left", padx=3)
         ttk.Button(buttons, text="恢复默认", command=self._reset).pack(side="left", padx=3)
+        ttk.Button(buttons, text="本地优先", command=self._local_first).pack(side="left", padx=3)
         self.reselect_var = tk.BooleanVar(value=False)
         tk.Checkbutton(
-            self, text="保存后按新顺序重选已有自动译名（不自动写入 Steam）",
-            variable=self.reselect_var, bg=BG, fg=FG, selectcolor=PANEL2,
-            activebackground=BG, activeforeground=FG, anchor="w",
+            self,
+            text="保存后按新顺序重选已有自动译名（不自动写入 Steam）",
+            variable=self.reselect_var,
+            bg=BG,
+            fg=FG,
+            selectcolor=PANEL2,
+            activebackground=BG,
+            activeforeground=FG,
+            anchor="w",
         ).pack(fill="x", padx=14, pady=4)
         bottom = tk.Frame(self, bg=BG)
         bottom.pack(fill="x", padx=14, pady=(4, 12))
         ttk.Button(bottom, text="取消", command=self.destroy).pack(side="right", padx=4)
-        ttk.Button(bottom, text="保存", style="Accent.TButton",
-                   command=self._save).pack(side="right", padx=4)
+        ttk.Button(bottom, text="保存", style="Accent.TButton", command=self._save).pack(
+            side="right", padx=4
+        )
 
     def _render(self):
         self.lb.delete(0, "end")
@@ -542,8 +680,13 @@ class SourcePriorityDialog(tk.Toplevel):
             return
         self.order[i], self.order[j] = self.order[j], self.order[i]
         self._render()
+        self.lb.selection_clear(0, "end")
         self.lb.selection_set(j)
         self.lb.see(j)
+
+    def _local_first(self):
+        self.order = providers.normalize_priority_order(["dictionary", "steam_official", *self.order])
+        self._render()
 
     def _reset(self):
         self.order = list(providers.DEFAULT_SOURCE_ORDER)
@@ -560,131 +703,157 @@ class SettingsDialog(tk.Toplevel):
         self.app = app
         self.title("设置")
         self.configure(bg=BG)
-        self.surface = RoundedSurface(self, radius=14, padding=16)
-        self.surface.pack(fill="both", expand=True)
-        content = self.surface.inner
-        self.resizable(False, False)
-        self.transient(app.root)
-        self.grab_set()
         s = app.settings
-        pad = {"padx": 10, "pady": 4}
-        self.vars: dict[str, tk.Variable] = {}
-        rows = [
-            ("steam_root", "Steam 目录（留空自动）", str(s.get("steam_root") or "")),
-            ("account", "账号目录（留空自动）", str(s.get("account") or "")),
-            ("proxy", "代理（如 http://127.0.0.1:7890，留空直连）", str(s.get("proxy") or "")),
-        ]
-        r = 0
-        for key, label, value in rows:
-            tk.Label(content, text=label, bg=BG, fg=FG).grid(row=r, column=0, sticky="w", **pad)
-            v = tk.StringVar(value=value)
-            self.vars[key] = v
-            tk.Entry(
-                content, textvariable=v, width=46, bg=PANEL2, fg=FG,
-                insertbackground=FG, relief="flat",
-            ).grid(row=r, column=1, sticky="we", **pad)
-            r += 1
-        for key in ("include_software", "all_known", "use_network", "auto_translate_new",
-                    "restart_steam", "lock_appinfo", "auto_repair_names"):
+        self.vars = {}
+        self.bind("<Escape>", lambda e: self.destroy())
+        frame = tk.Frame(self, bg=BG)
+        frame.pack(fill="both", expand=True, padx=24, pady=20)
+        tk.Label(frame, text="设置", bg=BG, fg=FG, font=(T.FONT, -22, "bold")).pack(
+            anchor="w", pady=(0, 16)
+        )
+        tabs = tk.Frame(frame, bg=BG)
+        tabs.pack(fill="x", pady=(0, 12))
+        panel = tk.Frame(frame, bg=PANEL, width=620, height=350)
+        panel.pack(fill="both", expand=True)
+        panel.grid_propagate(False)
+        panel.columnconfigure(0, weight=1)
+        panel.rowconfigure(0, weight=1)
+        self.pages = []
+        self.tabs = []
+        for index, title in enumerate(("游戏库与窗口", "翻译与网络", "写入与备份")):
+            page = tk.Frame(panel, bg=PANEL)
+            page.grid(row=0, column=0, sticky="nsew", padx=18, pady=14)
+            self.pages.append(page)
+            button = Action(tabs, title, lambda i=index: self.show_page(i), width=146)
+            button.pack(side="left", padx=(0, 8))
+            self.tabs.append(button)
+        library, network, safety = self.pages
+
+        def row(page, title, description=""):
+            host = tk.Frame(page, bg=PANEL)
+            host.pack(fill="x", pady=7)
+            labels = tk.Frame(host, bg=PANEL)
+            labels.pack(side="left", fill="x", expand=True)
+            tk.Label(labels, text=title, bg=PANEL, fg=FG, font=(T.FONT, -14)).pack(anchor="w")
+            if description:
+                tk.Label(labels, text=description, bg=PANEL, fg=MUTED, font=(T.FONT, -12)).pack(
+                    anchor="w"
+                )
+            return host
+
+        def toggle(page, key, title, description=""):
             self.vars[key] = tk.BooleanVar(value=bool(s.get(key)))
-        checks = [
-            ("include_software", "包含软件/工具（不只是游戏）"),
-            ("all_known", "显示 appinfo 中所有已知游戏（数量很多）"),
-            ("auto_translate_new", "启动扫描时自动联网翻译新增/待翻译游戏"),
-            ("use_network", "允许联网翻译 / 补全简介"),
-            ("restart_steam", "应用后自动启动 Steam"),
-            ("auto_repair_names", "启动时自动回写被 Steam 覆盖的名称（不重启 Steam）"),
-            ("lock_appinfo", "写入后把 appinfo 缓存设为只读，防止 Steam 覆盖中文名"),
-        ]
-        for key, label in checks:
-            row = tk.Frame(content, bg=BG)
-            row.grid(row=r, column=0, columnspan=2, sticky="w", **pad)
-            ToggleSwitch(row, self.vars[key]).pack(side="left")
-            tk.Label(row, text=label, bg=BG, fg=FG).pack(side="left", padx=(8, 0))
-            r += 1
-        tk.Label(content, text="界面动效", bg=BG, fg=FG).grid(
-            row=r, column=0, sticky="w", **pad
+            ToggleSwitch(row(page, title, description), self.vars[key]).pack(side="right", padx=4)
+
+        def entry(page, key, title, hint):
+            self.vars[key] = tk.StringVar(value=str(s.get(key) or ""))
+            ttk.Entry(
+                row(page, title, hint), textvariable=self.vars[key], font=(T.FONT, -13), width=37
+            ).pack(side="right", padx=4)
+
+        def choice(key, title, values, default):
+            self.vars[key] = tk.StringVar(value=s.get(key) or default)
+            host = row(library, title)
+            for value, label in reversed(values):
+                tk.Radiobutton(
+                    host,
+                    variable=self.vars[key],
+                    value=value,
+                    text=label,
+                    font=(T.FONT, -13),
+                    bg=PANEL,
+                    fg=FG,
+                    selectcolor=PANEL2,
+                    activebackground=PANEL,
+                    activeforeground=FG,
+                ).pack(side="right", padx=5)
+
+        entry(library, "steam_root", "Steam 安装目录", "留空时自动识别")
+        entry(library, "account", "账号目录", "留空时使用当前账号")
+        toggle(library, "all_known", "显示缓存中的全部游戏", "包括家庭共享和其他账号的本地缓存")
+        toggle(library, "include_software", "显示软件和工具")
+        choice(
+            "window_mode",
+            "启动窗口",
+            [("maximized", "最大化"), ("fullscreen", "全屏"), ("windowed", "记住窗口大小")],
+            "maximized",
         )
-        self.vars["ui_motion"] = tk.StringVar(value=str(s.get("ui_motion") or "full"))
-        motion_frame = tk.Frame(content, bg=BG)
-        motion_frame.grid(row=r, column=1, sticky="w", **pad)
-        for value, label in (("full", "完整"), ("reduced", "减少"), ("off", "关闭")):
-            tk.Radiobutton(
-                motion_frame, text=label, value=value, variable=self.vars["ui_motion"],
-                bg=BG, fg=FG, selectcolor=PANEL2, activebackground=BG,
-                activeforeground=FG,
-            ).pack(side="left", padx=(0, 10))
-        r += 1
-        self._source_priority = providers.normalize_priority_order(
-            s.get("source_priority")
+        choice(
+            "ui_motion", "界面动效", [("full", "完整"), ("reduced", "减少"), ("off", "关闭")], "full"
         )
+
+        toggle(network, "use_network", "允许联网",
+               f"关闭后仍可用内置词典（{translate.bundled_count():,} 款）和 Steam 本地中文名")
+        toggle(network, "auto_translate_new", "启动时自动翻译", "自动处理新增游戏和待翻译游戏")
+        entry(network, "proxy", "代理地址", "留空直连，如 http://127.0.0.1:7890")
+        self._source_priority = providers.normalize_priority_order(s.get("source_priority"))
         self._reselect_priority = False
-        tk.Label(content, text="参考源优先级", bg=BG, fg=FG).grid(
-            row=r, column=0, sticky="w", **pad
-        )
-        priority_frame = tk.Frame(content, bg=BG)
-        priority_frame.grid(row=r, column=1, sticky="we", **pad)
         self.priority_summary = tk.StringVar()
-        tk.Label(priority_frame, textvariable=self.priority_summary, bg=BG, fg=MUTED,
-                 anchor="w").pack(side="left", fill="x", expand=True)
-        ttk.Button(priority_frame, text="调整…", style="Small.TButton",
-                   command=self.open_source_priority).pack(side="right")
         self._update_priority_summary()
-        r += 1
-        tk.Label(content, text="备份保留数量", bg=BG, fg=FG).grid(row=r, column=0, sticky="w", **pad)
+        host = row(network, "翻译来源优先级")
+        Action(host, "调整顺序", self.open_source_priority).pack(side="right")
+        tk.Label(
+            network, textvariable=self.priority_summary, bg=PANEL, fg=ACCENT, font=(T.FONT, -13)
+        ).pack(anchor="w")
+        self.probe_button = Action(network, "测试联网翻译", self.test_network, width=146)
+        self.probe_button.pack(anchor="w", pady=13)
+
+        toggle(safety, "restart_steam", "应用完成后重新启动 Steam")
+        toggle(
+            safety,
+            "auto_repair_names",
+            "启动时自动修复被覆盖的名称",
+            "仅在 Steam 已退出时回写已应用的名称",
+        )
+        toggle(
+            safety,
+            "lock_appinfo",
+            "将写入后的缓存设为只读",
+            "会影响同一缓存分片内其他游戏的信息更新，可在工具中解除",
+        )
         self.vars["backup_keep"] = tk.IntVar(value=int(s.get("backup_keep", 10)))
         tk.Spinbox(
-            content, from_=1, to=50, textvariable=self.vars["backup_keep"], width=6,
-            bg=PANEL2, fg=FG, relief="flat",
-        ).grid(row=r, column=1, sticky="w", **pad)
-        r += 1
-        tk.Label(content, text="启动窗口", bg=BG, fg=FG).grid(
-            row=r, column=0, sticky="nw", **pad
-        )
-        self.vars["window_mode"] = tk.StringVar(
-            value=str(s.get("window_mode") or "maximized")
-        )
-        win_frame = tk.Frame(content, bg=BG)
-        win_frame.grid(row=r, column=1, sticky="w", **pad)
-        for value, label in (
-            ("maximized", "最大化（默认，保留标题栏）"),
-            ("fullscreen", "无边框全屏"),
-            ("windowed", "窗口化（记住大小）"),
-        ):
-            tk.Radiobutton(
-                win_frame, text=label, value=value, variable=self.vars["window_mode"],
-                bg=BG, fg=FG, selectcolor=PANEL2, activebackground=BG,
-                activeforeground=FG,
-            ).pack(anchor="w")
-        r += 1
-        btns = tk.Frame(content, bg=BG)
-        btns.grid(row=r, column=0, columnspan=2, sticky="e", pady=(10, 12), padx=10)
-        ttk.Button(btns, text="测试联网翻译", command=self.test_network).pack(side="left", padx=4)
-        ttk.Button(btns, text="打开备份目录", command=self.open_backups).pack(side="left", padx=4)
-        ttk.Button(btns, text="取消", command=self.destroy).pack(side="left", padx=4)
-        ttk.Button(btns, text="保存并重载", style="Accent.TButton", command=self.save).pack(
-            side="left", padx=4
-        )
-        self.update_idletasks()
-        w, h = self.surface.fit_content(720, 560)
-        sw = self.winfo_screenwidth()
-        sh = self.winfo_screenheight()
-        w = min(w, sw - 40)
-        h = min(h, sh - 80)
-        self.geometry(f"{w}x{h}+{(sw - w) // 2}+{max(20, (sh - h) // 2)}")
-        self.minsize(640, 480)
-        try:
-            self.lift()
-            self.focus_force()
-        except Exception:
-            pass
+            row(safety, "保留自动备份", "保留最近 1 至 50 份"),
+            from_=1,
+            to=50,
+            textvariable=self.vars["backup_keep"],
+            width=6,
+            bg=PANEL2,
+            fg=FG,
+            insertbackground=FG,
+            buttonbackground=PANEL2,
+            font=(T.FONT, -15),
+            relief="flat",
+        ).pack(side="right", padx=4)
+        Action(safety, "打开备份目录", self.open_backups).pack(anchor="w", pady=12)
+        footer = tk.Frame(frame, bg=BG)
+        footer.pack(fill="x", pady=(16, 0))
+        Action(footer, "保存并重载", self.save, primary=True).pack(side="right")
+        Action(footer, "取消", self.destroy).pack(side="right", padx=8)
+        self.show_page(0)
+        _center(self, app.root)
+
+    def show_page(self, index):
+        self.pages[index].lift()
+        for i, tab in enumerate(self.tabs):
+            tab.active = i == index
+            tab.draw()
 
     def _update_priority_summary(self) -> None:
         labels = [providers.LABELS.get(s, s) for s in self._source_priority[:4]]
-        self.priority_summary.set(" > ".join(labels) + (" > …" if len(self._source_priority) > 4 else ""))
+        self.priority_summary.set(
+            " > ".join(labels) + (" > …" if len(self._source_priority) > 4 else "")
+        )
 
     def open_source_priority(self) -> None:
-        SourcePriorityDialog(self.app, self._source_priority, self._apply_priority)
+        child = SourcePriorityDialog(self.app, self._source_priority, self._apply_priority, parent=self)
+
+        def restore_focus(event):
+            if event.widget is child and self.winfo_exists():
+                self.grab_set()
+                self.focus_set()
+
+        child.bind("<Destroy>", restore_focus, add="+")
 
     def _apply_priority(self, order: list[str], reselect: bool) -> None:
         self._source_priority = providers.normalize_priority_order(order)
@@ -699,20 +868,40 @@ class SettingsDialog(tk.Toplevel):
             messagebox.showerror("错误", str(exc), parent=self)
 
     def test_network(self) -> None:
+        if not self.vars["use_network"].get():
+            messagebox.showinfo("测试翻译源", "请先勾选允许联网，再进行测试。", parent=self)
+            return
+        if getattr(self, "_probing", False):
+            return
+        self._probing = True
         proxy = str(self.vars["proxy"].get() or "").strip() or None
-        self.app.log("正在测试翻译源（可能需要几秒）...")
+        self.probe_button.configure(text="测试中…", state="disabled")
 
         def work():
-            res = probe(proxy)
-            self.app.bus.put((
-                "log",
-                f"联网测试：Steam 商店={'可用' if res['steam'] else '不可用'}，"
-                f"MyMemory={'可用' if res['mymemory'] else '不可用'}",
-            ))
+            try:
+                msg = providers.format_probe(providers.probe_sources(proxy))
+            except Exception as exc:
+                msg = f"测试失败：{exc}"
+            self.app.bus.put(("source_probe", (self, msg)))
 
         threading.Thread(target=work, daemon=True).start()
 
+    def finish_probe(self, msg: str) -> None:
+        self._probing = False
+        self.app.log(msg)
+        if self.winfo_exists():
+            self.probe_button.configure(text="测试联网翻译", state="normal")
+            messagebox.showinfo("翻译源实测", msg, parent=self)
+
     def save(self) -> None:
+        try:
+            keep = int(self.vars["backup_keep"].get())
+            if not 1 <= keep <= 50:
+                raise ValueError
+        except (tk.TclError, ValueError):
+            self.show_page(2)
+            messagebox.showerror("设置", "备份保留数量应为 1 至 50 的整数。", parent=self)
+            return
         new = {
             "steam_root": str(self.vars["steam_root"].get()).strip(),
             "account": str(self.vars["account"].get()).strip(),
@@ -724,7 +913,7 @@ class SettingsDialog(tk.Toplevel):
             "restart_steam": bool(self.vars["restart_steam"].get()),
             "lock_appinfo": bool(self.vars["lock_appinfo"].get()),
             "auto_repair_names": bool(self.vars["auto_repair_names"].get()),
-            "backup_keep": int(self.vars["backup_keep"].get() or 10),
+            "backup_keep": keep,
             "window_mode": str(self.vars["window_mode"].get() or "maximized"),
             "ui_motion": str(self.vars["ui_motion"].get() or "full"),
             "source_priority": list(self._source_priority),
@@ -738,26 +927,21 @@ class SettingsDialog(tk.Toplevel):
             State.load().save_settings(self.app.settings)
         reselected = 0
         if self._reselect_priority and self.app.ctx:
-            reselected = providers.reselect_cached_candidates(
-                self.app.ctx.state, self._source_priority
-            )
+            reselected = providers.reselect_cached_candidates(self.app.ctx.state, self._source_priority)
             self.app.refresh_table()
             self.app.refresh_sidebar()
             self.app.refresh_inspector()
-            self.app.log(
-                f"已按新顺序重选 {reselected} 个自动译名；"
-                "点“应用名称”后才会写入 Steam"
-            )
+            self.app.log(f"已按新顺序重选 {reselected} 个自动译名；点“应用名称”后才会写入 Steam")
         self.destroy()
         need_reload = any(
-            old.get(k) != new.get(k)
-            for k in ("steam_root", "account", "include_software", "all_known")
+            old.get(k) != new.get(k) for k in ("steam_root", "account", "include_software", "all_known")
         )
         if need_reload:
             self.app.reload()
         else:
             self.app.update_status()
         self.app.apply_window_mode()
+
 
 class NameDriftDialog(tk.Toplevel):
     """List the names Steam replaced and offer one-click write-back."""
@@ -766,7 +950,7 @@ class NameDriftDialog(tk.Toplevel):
         super().__init__(app.root)
         self.app = app
         self.title("检查名称覆盖")
-        self.configure(bg=BG)
+        self.configure(bg=PANEL)
         self.transient(app.root)
         self.grab_set()
         self.resizable(False, False)
@@ -787,7 +971,7 @@ class NameDriftDialog(tk.Toplevel):
             "shards": "分片缓存 appinfo_*.vdf",
             "monolithic": "单文件缓存 appinfo.vdf",
         }.get(report.cache_kind, "未找到 appinfo 缓存")
-        tk.Label(content, text=f"Steam 名称守护 · {kind}", bg=BG, fg=FG).pack(anchor="w")
+        tk.Label(content, text=f"Steam 名称守护 · {kind}", bg=PANEL, fg=FG).pack(anchor="w")
         rows = [
             f"已记录应用名称：{report.applied_total} 个",
             f"名称正常：{max(0, report.checked - report.count)} 个",
@@ -801,8 +985,8 @@ class NameDriftDialog(tk.Toplevel):
                 f"其中 {len(report.refreshed_drifted)} 个名称被覆盖"
             )
         if locked:
-            rows.append(f"只读锁定：{locked}/{total} 个 appinfo 文件（Steam 无法覆盖这些名称）")
-        tk.Label(content, text="\n".join(rows), bg=BG, fg=MUTED, justify="left").pack(
+            rows.append(f"只读锁定：{locked}/{total} 个 appinfo 文件")
+        tk.Label(content, text="\n".join(rows), bg=PANEL, fg=MUTED, justify="left").pack(
             anchor="w", pady=(4, 8)
         )
 
@@ -810,8 +994,13 @@ class NameDriftDialog(tk.Toplevel):
             box = tk.Frame(content, bg=PANEL2)
             box.pack(fill="both", expand=True)
             lb = tk.Listbox(
-                box, height=min(12, max(4, len(report.drifted))), width=92,
-                bg=PANEL2, fg=FG, relief="flat", highlightthickness=0,
+                box,
+                height=min(12, max(4, len(report.drifted))),
+                width=92,
+                bg=PANEL2,
+                fg=FG,
+                relief="flat",
+                highlightthickness=0,
             )
             lb.pack(side="left", fill="both", expand=True, padx=4, pady=4)
             scroll = tk.Scrollbar(box, command=lb.yview)
@@ -829,38 +1018,59 @@ class NameDriftDialog(tk.Toplevel):
         else:
             tk.Label(
                 content,
-                text="没有发现被 Steam 覆盖的名称。Steam 每次启动都会更新部分游戏元数据，"
-                     "开启只读锁定可以避免名称被覆盖。",
-                bg=BG, fg=MUTED, wraplength=760, justify="left",
+                text="没有已应用的名称可供检查。"
+                if not report.applied_total
+                else "本次未发现名称被覆盖。",
+                bg=PANEL,
+                fg=MUTED,
+                wraplength=760,
+                justify="left",
             ).pack(anchor="w", pady=6)
 
-        btns = tk.Frame(content, bg=BG)
+        btns = tk.Frame(content, bg=PANEL)
         btns.pack(fill="x", pady=(10, 0))
         if report.drifted:
-            ttk.Button(btns, text="仅回写（不重启 Steam）",
-                       command=lambda: self._start(lock=False, restart=False, close=False)
-                       ).pack(side="left", padx=4)
-            ttk.Button(btns, text="回写并重启 Steam", style="Accent.TButton",
-                       command=lambda: self._start(lock=False, restart=True, close=True)
-                       ).pack(side="left", padx=4)
-            ttk.Button(btns, text="回写并锁定（推荐）",
-                       command=lambda: self._start(lock=True, restart=True, close=True)
-                       ).pack(side="left", padx=4)
-            ttk.Button(btns, text="全部重写…", command=self._full_rewrite).pack(
-                side="left", padx=4
-            )
+            ttk.Button(
+                btns,
+                text="仅回写（需先退出 Steam）",
+                command=lambda: self._start(lock=False, restart=False, close=False),
+            ).pack(side="left", padx=4)
+            ttk.Button(
+                btns,
+                text="回写并重启 Steam",
+                style="Accent.TButton",
+                command=lambda: self._start(lock=False, restart=True, close=True),
+            ).pack(side="left", padx=4)
+            ttk.Button(
+                btns,
+                text="回写并锁定（推荐）",
+                command=lambda: self._start(lock=True, restart=True, close=True),
+            ).pack(side="left", padx=4)
+            ttk.Button(btns, text="全部重写…", command=self._full_rewrite).pack(side="left", padx=4)
         if locked:
             ttk.Button(btns, text="解除只读锁定", command=self._unlock).pack(side="left", padx=4)
         ttk.Button(btns, text="关闭", command=self.destroy).pack(side="right", padx=4)
 
         self.update_idletasks()
-        w, h = self.surface.fit_content(860, 460)
+        w, h = (
+            self.surface.fit_content(860, 460) if report.drifted else self.surface.fit_content(655, 210)
+        )
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
         w, h = min(w, sw - 40), min(h, sh - 80)
         self.geometry(f"{w}x{h}+{(sw - w) // 2}+{max(20, (sh - h) // 2)}")
 
     def _start(self, *, lock: bool, restart: bool, close: bool) -> None:
         report = self.report
+        action = "会关闭并重启 Steam。" if close and restart else "需要先退出 Steam。"
+        if lock:
+            action += "写入后将锁定相关缓存文件。"
+        if not messagebox.askyesno(
+            "回写名称",
+            f"将向 Steam 回写 {report.count} 款游戏的名称。{action}\n是否继续？",
+            parent=self,
+            default="no",
+        ):
+            return
         self.destroy()
 
         def work():
@@ -896,61 +1106,55 @@ class AboutDialog(tk.Toplevel):
         self.transient(app.root)
         self.grab_set()
         self.resizable(False, False)
-        self.surface = RoundedSurface(self, radius=14, padding=18)
-        self.surface.pack(fill="both", expand=True)
-        content = self.surface.inner
-
-        lines = about_lines(first_run)
-        tk.Label(
-            content,
-            text=lines[0],
-            bg=BG,
-            fg="#ffffff",
-            font=("Microsoft YaHei UI", 13, "bold"),
+        self.bind("<Escape>", lambda e: self.destroy())
+        pane = tk.Frame(self, bg=BG)
+        pane.pack(padx=22, pady=22)
+        sky = tk.Canvas(pane, width=532, height=108, bg=BG, bd=0, highlightthickness=0)
+        sky.pack()
+        self.sky = ui_art.panorama(532, 108)
+        if self.sky:
+            sky.create_image(0, 0, image=self.sky, anchor="nw")
+        sky.create_text(23, 40, text="Steam 统译", font=(T.FONT, -24, "bold"), fill="white", anchor="w")
+        sky.create_text(
+            23,
+            75,
+            text=f"STEAM UNIFY    /    v{APP_VERSION}",
+            font=("Segoe UI", -13),
+            fill="#cecbff",
             anchor="w",
-        ).pack(anchor="w")
-        for line in lines[1:]:
-            color = MUTED if (not line or line.endswith("提示：")) else FG
-            tk.Label(
-                content,
-                text=line,
-                bg=BG,
-                fg=color,
-                justify="left",
-                anchor="w",
-                font=("Microsoft YaHei UI", 9),
-            ).pack(anchor="w", pady=(2 if line else 4, 0))
-
-        self.status_var = tk.StringVar()
-        buttons = tk.Frame(content, bg=BG)
-        buttons.pack(fill="x", pady=(14, 0))
-        ttk.Button(
-            buttons, text="打开 GitHub", style="Small.TButton", command=self._open_repo
-        ).pack(side="left", padx=(0, 6))
-        ttk.Button(
-            buttons, text="复制反馈群号", style="Small.TButton", command=self._copy_group
-        ).pack(side="left", padx=(0, 6))
-        ttk.Button(
-            buttons,
-            text="知道了" if first_run else "关闭",
-            style="Accent.TButton",
-            command=self.destroy,
-        ).pack(side="right")
+        )
+        if first_run:
+            for i, title in enumerate(
+                [
+                    "自动翻译会将译名保存到本地。",
+                    "选中游戏可对照原名、查看来源，双击即可编辑。",
+                    "确认译名后，通过「应用名称」写入 Steam。",
+                ],
+                1,
+            ):
+                row = tk.Frame(pane, bg=BG)
+                row.pack(fill="x", pady=(12, 0))
+                tk.Label(row, text=f"0{i}", bg=BG, fg=ACCENT, font=("Segoe UI", -14, "bold")).pack(
+                    side="left"
+                )
+                tk.Label(row, text=title, bg=BG, fg=FG, font=(T.FONT, -14)).pack(side="left", padx=9)
         tk.Label(
-            content, textvariable=self.status_var, bg=BG, fg=GREEN,
-            font=("Microsoft YaHei UI", 9), anchor="w",
-        ).pack(anchor="w", pady=(6, 0))
-
-        self.update_idletasks()
-        w, h = self.surface.fit_content(520, 300)
-        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
-        w, h = min(w, sw - 40), min(h, sh - 80)
-        self.geometry(f"{w}x{h}+{(sw - w) // 2}+{max(20, (sh - h) // 2)}")
-        try:
-            self.lift()
-            self.focus_force()
-        except Exception:
-            pass
+            pane,
+            text=f"制作者  {AUTHOR}     ·     反馈群  {FEEDBACK_GROUP}",
+            font=(T.FONT, -13),
+            bg=BG,
+            fg=MUTED,
+        ).pack(anchor="w", pady=(20, 0))
+        self.status_var = tk.StringVar(value=GITHUB_REPO)
+        tk.Label(pane, textvariable=self.status_var, bg=BG, fg=MUTED).pack(anchor="w")
+        buttons = tk.Frame(pane, bg=BG)
+        buttons.pack(fill="x", pady=(18, 0))
+        Action(buttons, "GitHub ↗", self._open_repo).pack(side="left")
+        Action(buttons, "复制群号", self._copy_group).pack(side="left", padx=8)
+        Action(buttons, "开始使用" if first_run else "关闭", self.destroy, primary=True).pack(
+            side="right"
+        )
+        _center(self, app.root)
 
     def _open_repo(self) -> None:
         try:

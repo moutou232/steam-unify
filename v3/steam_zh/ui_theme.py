@@ -3,27 +3,27 @@
 from __future__ import annotations
 
 # Surfaces
-BG = "#0d1117"
-SURFACE = "#141b24"
-SURFACE_2 = "#1a2330"
-SURFACE_3 = "#202c3a"
-BORDER = "#263444"
-BORDER_2 = "#324256"
+BG = "#0e1019"
+SURFACE = "#171a27"
+SURFACE_2 = "#202437"
+SURFACE_3 = "#2b3049"
+BORDER = "#292e42"
+BORDER_2 = "#393f58"
 
 # Text
-TEXT = "#dbe7f3"
-MUTED = "#8798aa"
-DIM = "#5d6e80"
+TEXT = "#eef0fe"
+MUTED = "#a4abc3"
+DIM = "#838ba8"
 
 # Brand and states
-PRIMARY = "#2f80b7"
-PRIMARY_HOVER = "#3a91cc"
-PRIMARY_PRESSED = "#2a6f9f"
-ACCENT = "#5db6e8"
-SUCCESS = "#59c38a"
-WARNING = "#e0a84a"
-DANGER = "#d66a6a"
-SELECTION = "#1d3a50"
+PRIMARY = "#705bf0"
+PRIMARY_HOVER = "#8270ff"
+PRIMARY_PRESSED = "#5943d3"
+ACCENT = "#b0a2ff"
+SUCCESS = "#50dcba"
+WARNING = "#f5bd6a"
+DANGER = "#ff888f"
+SELECTION = "#2e2b50"
 
 # Spacing
 SPACE_1 = 4
@@ -48,3 +48,6 @@ FONT_DISPLAY = (FONT, 15, "bold")
 PANEL = SURFACE
 PANEL2 = SURFACE_2
 FG = TEXT
+
+NAV = "#131522"
+ICON = "Segoe MDL2 Assets"

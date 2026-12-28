@@ -223,23 +223,31 @@ class CacheSnapshot:
             snapshot.app_info = info.load_appinfo()
         return snapshot
 
+    def after_shutdown(self, env: steamenv.SteamEnv, backup_dir: Path) -> "CacheSnapshot":
+        # Steam may save newer records or switch layouts while shutting down.
+        current = AppInfoCache.detect(env)
+        if not current.exists or current.kind == self.info.kind:
+            self.restore_if_missing(env, backup_dir)
+        return self.capture(AppInfoCache.detect(env).require(env.root))
+
     def restore_if_missing(self, env: steamenv.SteamEnv, backup_dir: Path) -> None:
         """Restore only appinfo files from the pre-shutdown backup if needed."""
         backup_dir = Path(backup_dir)
         if self.info.kind == CacheKind.SHARDS:
             current = env.shard_dir
             files = list(current.glob("appinfo_*.vdf")) if current.is_dir() else []
-            if len(files) >= self.shard_count and files:
-                return
             source = backup_dir / "appinfo"
+            if files and not source.is_dir() and len(files) >= self.shard_count:
+                return
             if not source.is_dir():
                 raise CacheError(
                     "Steam 退出后 appinfo 分片缓存消失，但备份中没有 appinfo 目录；"
                     "请重新启动 Steam 后再试。"
                 )
-            if current.exists():
-                shutil.rmtree(current)
-            shutil.copytree(source, current)
+            current.mkdir(parents=True, exist_ok=True)
+            for path in source.glob("appinfo_*.vdf"):
+                if not (current / path.name).exists():
+                    shutil.copy2(path, current / path.name)
             return
         if self.info.kind == CacheKind.MONOLITHIC:
             if env.appinfo.is_file():
@@ -248,8 +256,9 @@ class CacheSnapshot:
                               backup_dir / "steamapps" / "appinfo.vdf",
                               backup_dir / "appinfo.vdf"):
                 if candidate.is_file():
-                    env.appinfo.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(candidate, env.appinfo)
+                    target = self.info.appinfo_path or env.appinfo
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(candidate, target)
                     return
             raise CacheError(
                 "Steam 退出后 appinfo.vdf 消失，但备份中没有对应文件；"

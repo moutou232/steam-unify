@@ -55,7 +55,8 @@ class ShardTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             for src in self.shards:
-                shutil.copy2(src, Path(td) / src.name)
+                # The real cache may be locked read-only. Keep the test copy writable.
+                shutil.copyfile(src, Path(td) / src.name)
             ss = ShardSet.load(td)
             targets = list(ss.by_appid)[:20]
             for appid in targets:

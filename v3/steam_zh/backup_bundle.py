@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-import shutil
+import os
 import tempfile
 import time
 import zipfile
@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import apply, cache, steamenv
-from .state import State
+from .state import APP_VERSION, State
 
 FORMAT = "steam-unify-backup"
 FORMAT_VERSION = 1
@@ -76,8 +76,6 @@ def export_backup(
         auto_dir = apply.backup(
             env, state, steamenv.installed_apps(env.root), base=temp
         )
-        state_copy = auto_dir / "state.json"
-        shutil.copy2(apply.paths.data_dir() / "state.json", state_copy)
         manifest_path = auto_dir / "manifest.json"
         try:
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -94,7 +92,7 @@ def export_backup(
         manifest.update({
             "format": FORMAT,
             "format_version": FORMAT_VERSION,
-            "app_version": "3.1.2",
+            "app_version": APP_VERSION,
             "created": int(time.time()),
             "account": env.account,
             "cache_kind": cache_info.kind.value,
@@ -112,16 +110,27 @@ def export_backup(
         tmp_zip = path.with_name(path.name + ".tmp")
         with zipfile.ZipFile(tmp_zip, "w", zipfile.ZIP_DEFLATED) as zf:
             count = _zip_add_tree(zf, auto_dir, "backup")
-        tmp_zip.replace(path)
+        try:
+            peek_backup(tmp_zip)
+            tmp_zip.replace(path)
+        finally:
+            tmp_zip.unlink(missing_ok=True)
         size = path.stat().st_size
     if log:
         log(f"备份已导出：{path}（{size / 1024 / 1024:.1f} MB）")
     return ExportResult(path, count, size, cache_info.kind.value, env.account)
 
 
+def _reserved(part: str) -> bool:
+    if hasattr(os.path, "isreserved"):
+        return os.path.isreserved(part)
+    return Path(part).is_reserved()
+
+
 def _validate_member(name: str) -> None:
-    pure = Path(name)
-    if pure.is_absolute() or ".." in pure.parts or any(part == "" for part in pure.parts):
+    if (not isinstance(name, str) or "\\" in name or ":" in name
+            or any(part in {"", ".", ".."} or part.endswith((" ", "."))
+                   or _reserved(part) for part in name.split("/"))):
         raise BackupError(f"备份包包含不安全路径：{name}")
     if len(name) > 300:
         raise BackupError(f"备份包路径过长：{name[:80]}")
@@ -146,16 +155,18 @@ def peek_backup(path: Path) -> dict:
         for info in infos:
             _validate_member(info.filename)
         names = {i.filename for i in infos}
+        if len({n.casefold() for n in names}) != len(infos):
+            raise BackupError("备份包包含重复文件")
         if "backup/manifest.json" not in names:
             raise BackupError("备份包缺少 manifest.json")
         try:
             manifest = json.loads(zf.read("backup/manifest.json").decode("utf-8"))
         except (KeyError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise BackupError("manifest.json 损坏") from exc
-        if manifest.get("format") != FORMAT:
+        if not isinstance(manifest, dict) or manifest.get("format") != FORMAT:
             raise BackupError("不是 Steam 统译备份文件")
-        if int(manifest.get("format_version", 0)) > FORMAT_VERSION:
-            raise BackupError("备份格式版本过新")
+        if manifest.get("format_version") != FORMAT_VERSION:
+            raise BackupError("不支持的备份格式版本")
         return manifest
 
 
@@ -170,75 +181,91 @@ def import_backup(
     manifest = peek_backup(path)
     current = cache.AppInfoCache.detect(env).require()
     backup_kind = str(manifest.get("cache_kind") or "")
-    if backup_kind and backup_kind != current.kind.value:
+    if backup_kind != current.kind.value:
         raise BackupError(
             f"备份使用 {backup_kind} 缓存，当前 Steam 使用 {current.kind.value}；"
             "为避免损坏，跨缓存格式的备份不能直接导入。"
         )
     backup_account = str(manifest.get("account") or "")
-    if backup_account and backup_account != env.account:
+    if backup_account != env.account:
         raise BackupError(
             f"备份账号为 {backup_account}，当前 Steam 账号为 {env.account}；"
             "为避免收藏集错乱，请切换到对应账号后再导入。"
         )
-    apply.preflight_writable(env)
+    items = manifest.get("files")
+    if not isinstance(items, list) or not items:
+        raise BackupError("备份缺少文件清单")
     with tempfile.TemporaryDirectory(prefix="steam-unify-import-") as td:
-        temp = Path(td)
+        backup_dir = Path(td) / "backup"
         with zipfile.ZipFile(path) as zf:
-            zf.extractall(temp)
-        backup_dir = temp / "backup"
-        if not backup_dir.is_dir():
-            raise BackupError("备份目录结构损坏")
-        # Verify every declared file.
-        for item in manifest.get("files", []):
-            if not isinstance(item, dict):
-                raise BackupError("manifest 文件列表损坏")
-            rel = str(item.get("path") or "")
-            _validate_member(rel)
-            file = backup_dir / rel
-            if not file.is_file():
-                raise BackupError(f"备份缺少文件：{rel}")
-            if item.get("size") is not None and file.stat().st_size != int(item["size"]):
-                raise BackupError(f"备份文件大小不匹配：{rel}")
-            if item.get("sha256") and _sha256(file) != item["sha256"]:
-                raise BackupError(f"备份文件校验失败：{rel}")
-        was_running = steamenv.steam_running()
-        if was_running:
-            steamenv.close_steam(env, log=log)
-            time.sleep(1.5)
-        safety = apply.backup(env, state, steamenv.installed_apps(env.root))
+            files = {}
+            for item in items:
+                if not isinstance(item, dict):
+                    raise BackupError("备份文件清单损坏")
+                rel = item.get("path")
+                _validate_member(rel)
+                member = "backup/" + rel
+                if member in files or member in {"backup/manifest.json", "backup/README.txt"}:
+                    raise BackupError("备份文件清单重复或包含保留文件")
+                files[member] = item
+            actual = set(zf.namelist()) - {"backup/manifest.json", "backup/README.txt"}
+            if actual != set(files):
+                raise BackupError("备份内容与清单不一致")
+            for member, item in files.items():
+                if zf.getinfo(member).file_size != item.get("size"):
+                    raise BackupError(f"备份文件大小不匹配：{member}")
+                file = Path(zf.extract(member, td))
+                if _sha256(file) != item.get("sha256"):
+                    raise BackupError(f"备份文件校验失败：{member}")
+
         try:
-            count = apply._restore_files(env, state, backup_dir, restore_state=True)
-            state_file = backup_dir / "state.json"
-            state_restored = False
-            if state_file.is_file():
-                try:
-                    data = json.loads(state_file.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError) as exc:
-                    raise BackupError(f"state.json 损坏：{exc}") from exc
-                if not isinstance(data, dict):
-                    raise BackupError("state.json 不是对象")
-                state.data = data
-                state.data.setdefault("version", 3)
-                state.save()
-                state_restored = True
-            if log:
-                log(f"已导入 {count} 个文件（安全备份：{safety}）")
-        except Exception:
-            try:
-                apply._restore_files(env, state, safety, restore_state=False)
-            except Exception:
-                pass
-            if was_running or restart:
-                try:
-                    steamenv.start_steam(env)
-                except Exception:
-                    pass
+            data = json.loads((backup_dir / "state.json").read_text(encoding="utf-8"))
+            imported = State.from_saved_data(data)
+            imported.data["settings"] = state.settings
+            if str(data.get("account", env.account)) != env.account:
+                raise BackupError("state.json 的 Steam 账号与当前账号不一致")
+            mono = apply._find_backup_file(backup_dir, env, "appinfo.vdf", ["appcache", "steamapps"])
+            if current.kind == cache.CacheKind.MONOLITHIC:
+                if not mono:
+                    raise BackupError("缺少单文件缓存")
+                cache.AppInfoCache(current.kind, appinfo_path=mono).load_appinfo()
+            else:
+                if mono:
+                    raise BackupError("分片备份中包含冲突的单文件缓存")
+                shards = cache.AppInfoCache(current.kind, shard_dir=backup_dir / "appinfo").load_shards()
+                if shards.warnings:
+                    raise BackupError("备份中存在无法读取的分片")
+        except BackupError:
             raise
+        except Exception as exc:
+            raise BackupError(f"备份数据不完整或无法读取：{exc}") from exc
+
+        installed = steamenv.installed_apps(env.root)
+        apply.preflight_writable(env, installed=installed)
+        was_running = steamenv.steam_running()
+        safety = apply.backup(env, state, installed)
+        previous = state.data
+        try:
+            if was_running:
+                steamenv.close_steam(env, log=log)
+            try:
+                count = apply._restore_files(env, state, backup_dir, restore_state=False)
+                state.data = imported.data
+                state.data["locked_shards"] = [p.name for p in cache.readonly_shards(env.shard_dir)]
+                state.save()
+            except Exception as exc:
+                state.data = previous
+                try:
+                    apply._restore_files(env, state, safety, restore_state=False)
+                except Exception as rollback:
+                    raise BackupError(f"导入和回滚均失败：{rollback}。安全备份位于 {safety}") from exc
+                raise
+        except Exception:
+            if was_running and not steamenv.steam_running():
+                steamenv.start_steam(env)
+            raise
+        if log:
+            log(f"已导入 {count} 个文件（安全备份：{safety}）")
         if restart:
             steamenv.start_steam(env)
-    return ImportResult(
-        path, count, state_restored,
-        str(manifest.get("cache_kind") or ""),
-        str(manifest.get("account") or ""),
-    )
+    return ImportResult(path, count, True, backup_kind, backup_account)

@@ -498,6 +498,7 @@ class AppInfo:
         finally:
             try:
                 tmp.unlink()
+                tmp.parent.rmdir()
             except OSError:
                 pass
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import queue
+import re
 import threading
 import time
 import traceback
@@ -15,7 +16,6 @@ from . import (
     apply,
     backup_bundle,
     collection_actions,
-    category_model,
     category_state,
     descriptions,
     guard,
@@ -24,19 +24,16 @@ from . import (
     scoring,
     service,
     steamenv,
+    undo,
     ui_widgets,
 )
 from .gui_dialogs import (
     APP_TITLE,
     BG,
-    CATEGORY_COLORS,
     FG,
-    GREEN,
     MUTED,
-    ORANGE,
     PANEL,
     PANEL2,
-    RED,
     SOURCE_LABEL,
     STATUS_FILTERS,
     ACCENT,
@@ -47,17 +44,20 @@ from .gui_dialogs import (
     NameEditDialog,
     SettingsDialog,
 )
-from .state import APP_VERSION, State
+from .state import APP_VERSION, State, stage_name
 from .gui_plan_dialogs import PlanImportDialog
+from .gui_presets import PresetDialog
 from .ui_anim import Animator, set_motion_mode
-from .ui_components import (toast, ToggleSwitch, MotionButton, RoundedSurface, RoundedField, TabBar, AnimatedSelect, AnimatedMenuButton)
-from .ui_sidebar import SidebarList
+from .ui_components import toast, RoundedSurface, RoundedField, AnimatedSelect, TaskProgress
+from .ui_sidebar import SidebarList, Action, Summary, ICONS
+from .ui_details import GameDetails
+from . import ui_theme as T, ui_art
 from . import collection_plan
 
 # The two workspaces shown in the tab bar and the 视图 menu.  "全部" was
 # removed in v3.1.4: applying names lives on the 翻译名称 workspace.
 WORKSPACES: list[tuple[str, str]] = [
-    ("names", "翻译名称"),
+    ("names", "名称翻译"),
     ("categories", "分类整理"),
 ]
 DEFAULT_WORKSPACE = "names"
@@ -67,18 +67,14 @@ class SteamZhApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title(APP_TITLE)
-        try:
-            scaling = float(root.tk.call("tk", "scaling")) or 1.0
-        except Exception:
-            scaling = 1.0
         self.settings = State.load_settings()
         set_motion_mode(str(self.settings.get("ui_motion") or "full"))
         sw = root.winfo_screenwidth()
         sh = root.winfo_screenheight()
-        w = min(sw, 1200)
-        h = min(sh, 800)
+        w = min(sw, 1380)
+        h = min(sh, 880)
         self.root.geometry(f"{w}x{h}+{max(0, (sw - w) // 2)}+{max(0, (sh - h) // 2)}")
-        self.root.minsize(1100, 720)
+        self.root.minsize(min(sw, 1060), min(sh - 50, 660))
         self.root.configure(bg=BG)
         self.root.option_add("*TCombobox*Listbox.background", PANEL2)
         self.root.option_add("*TCombobox*Listbox.foreground", FG)
@@ -86,6 +82,7 @@ class SteamZhApp:
         self.root.option_add("*TCombobox*Listbox.selectForeground", FG)
         self.ctx: service.Context | None = None
         self.busy = False
+        self._active_task = ""
         self.cancel_flag = False
         self.games_by_id: dict[int, object] = {}
         self.bus: queue.Queue = queue.Queue()
@@ -94,19 +91,14 @@ class SteamZhApp:
         self.log_visible = False
         self.last_batch_snapshot: dict[int, list[str]] | None = None
         self.drift_report = None
-        self._sidebar_guard = False
         self.workspace = DEFAULT_WORKSPACE
-        self._collection_filter: set[int] | None = None
         self._collection_name = ""
         self.inspector_visible = True
         self._source_loading: set[int] = set()
         self._refresh_after = None
         self._originals_running = False
         self._originals_attempted = False
-        self._undo_after_originals = False
-        self._undo_after_prepare = False
-        self._pending_undo_mode = "both"
-        self.buttons: dict[str, ttk.Button] = {}
+        self.buttons: dict[str, Action] = {}
         self._build_style()
         self._build_ui()
         self.root.after_idle(self.apply_window_mode)
@@ -154,15 +146,19 @@ class SteamZhApp:
             # Fill the Windows work area (excludes taskbar) and keep the native
             # title bar.  This is more reliable than tk's zoomed state here.
             try:
+
                 class _Rect(ctypes.Structure):
-                    _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
-                                ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+                    _fields_ = [
+                        ("left", ctypes.c_long),
+                        ("top", ctypes.c_long),
+                        ("right", ctypes.c_long),
+                        ("bottom", ctypes.c_long),
+                    ]
+
                 rect = _Rect()
-                ctypes.windll.user32.SystemParametersInfoW(
-                    0x0030, 0, ctypes.byref(rect), 0
-                )
-                w = max(1100, rect.right - rect.left - 16)
-                h = max(720, rect.bottom - rect.top - 48)
+                ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0)
+                w = max(960, rect.right - rect.left - 16)
+                h = max(600, rect.bottom - rect.top - 48)
                 self.root.geometry(f"{w}x{h}+{rect.left}+{rect.top}")
             except Exception:
                 try:
@@ -179,7 +175,7 @@ class SteamZhApp:
                 pass
         sw = self.root.winfo_screenwidth()
         sh = self.root.winfo_screenheight()
-        w, h = min(sw, 1200), min(sh, 800)
+        w, h = min(sw, 1380), min(sh, 880)
         self.root.geometry(f"{w}x{h}+{max(0, (sw - w) // 2)}+{max(0, (sh - h) // 2)}")
 
     def _toggle_fullscreen(self) -> None:
@@ -193,6 +189,21 @@ class SteamZhApp:
             pass
 
     def _on_close(self) -> None:
+        if self.busy and getattr(self, "_active_task", "") in {
+            "apply",
+            "undo_all",
+            "autofix",
+            "guard_repair",
+            "guard_apply",
+            "restore",
+            "import_backup",
+            "export_backup",
+            "collection_action",
+            "plan_apply",
+        }:
+            self.cancel_flag = True
+            self._append_log("正在等待任务安全结束，请稍后再关闭窗口。")
+            return
         try:
             mode = str(self.settings.get("window_mode") or "maximized")
             if mode == "windowed" and not self.root.attributes("-fullscreen"):
@@ -210,80 +221,163 @@ class SteamZhApp:
         style = ttk.Style(self.root)
         style.theme_use("clam")
         from . import ui_theme as T
+
         style.configure(
-            ".", background=BG, foreground=FG, fieldbackground=PANEL2,
-            bordercolor=T.BORDER, lightcolor=T.BORDER, darkcolor=T.BORDER,
+            ".",
+            background=BG,
+            foreground=FG,
+            fieldbackground=PANEL2,
+            bordercolor=T.BORDER,
+            lightcolor=T.BORDER,
+            darkcolor=T.BORDER,
             font=(T.FONT, 9),
         )
-        style.configure("TButton", background=T.SURFACE_2, foreground=T.TEXT,
-                        padding=(10, 5), borderwidth=0, focusthickness=0,
-                        font=(T.FONT, 9))
-        style.map("TButton",
-                  background=[("active", T.SURFACE_3), ("disabled", "#151d27")],
-                  foreground=[("disabled", T.DIM)],
-                  relief=[("pressed", "flat")])
-        style.configure("Primary.TButton", background=T.PRIMARY, foreground="white",
-                        padding=(14, 6), borderwidth=0,
-                        font=(T.FONT, 9, "bold"))
-        style.map("Primary.TButton",
-                  background=[("active", T.PRIMARY_HOVER), ("pressed", T.PRIMARY_PRESSED),
-                              ("disabled", "#26333f")],
-                  foreground=[("disabled", T.DIM)])
-        style.configure("Accent.TButton", background=T.PRIMARY, foreground="white",
-                        padding=(12, 5), borderwidth=0,
-                        font=(T.FONT, 9, "bold"))
-        style.map("Accent.TButton",
-                  background=[("active", T.PRIMARY_HOVER), ("disabled", "#26333f")],
-                  foreground=[("disabled", T.DIM)])
-        style.configure("Secondary.TButton", background=T.SURFACE_2, foreground=T.TEXT,
-                        padding=(10, 5), borderwidth=0)
-        style.map("Secondary.TButton", background=[("active", T.SURFACE_3),
-                                                   ("disabled", "#151d27")],
-                  foreground=[("disabled", T.DIM)])
-        style.configure("Ghost.TButton", background=BG, foreground=T.MUTED,
-                        padding=(8, 4), borderwidth=0)
-        style.map("Ghost.TButton", background=[("active", T.SURFACE_2)],
-                  foreground=[("active", T.TEXT)])
-        style.configure("Tool.TMenubutton", background=T.SURFACE_2, foreground=T.TEXT,
-                        padding=(10, 5), borderwidth=0)
+        style.configure(
+            "TButton",
+            background=T.SURFACE_2,
+            foreground=T.TEXT,
+            padding=(10, 5),
+            borderwidth=0,
+            focusthickness=0,
+            font=(T.FONT, 9),
+        )
+        style.map(
+            "TButton",
+            background=[("active", T.SURFACE_3), ("disabled", "#151d27")],
+            foreground=[("disabled", T.DIM)],
+            relief=[("pressed", "flat")],
+        )
+        style.configure(
+            "Primary.TButton",
+            background=T.PRIMARY,
+            foreground="white",
+            padding=(14, 6),
+            borderwidth=0,
+            font=(T.FONT, 9, "bold"),
+        )
+        style.map(
+            "Primary.TButton",
+            background=[
+                ("active", T.PRIMARY_HOVER),
+                ("pressed", T.PRIMARY_PRESSED),
+                ("disabled", "#26333f"),
+            ],
+            foreground=[("disabled", T.DIM)],
+        )
+        style.configure(
+            "Accent.TButton",
+            background=T.PRIMARY,
+            foreground="white",
+            padding=(12, 5),
+            borderwidth=0,
+            font=(T.FONT, 9, "bold"),
+        )
+        style.map(
+            "Accent.TButton",
+            background=[("active", T.PRIMARY_HOVER), ("disabled", "#26333f")],
+            foreground=[("disabled", T.DIM)],
+        )
+        style.configure(
+            "Secondary.TButton",
+            background=T.SURFACE_2,
+            foreground=T.TEXT,
+            padding=(10, 5),
+            borderwidth=0,
+        )
+        style.map(
+            "Secondary.TButton",
+            background=[("active", T.SURFACE_3), ("disabled", "#151d27")],
+            foreground=[("disabled", T.DIM)],
+        )
+        style.configure(
+            "Ghost.TButton", background=BG, foreground=T.MUTED, padding=(8, 4), borderwidth=0
+        )
+        style.map(
+            "Ghost.TButton", background=[("active", T.SURFACE_2)], foreground=[("active", T.TEXT)]
+        )
+        style.configure(
+            "Tool.TMenubutton",
+            background=T.SURFACE_2,
+            foreground=T.TEXT,
+            padding=(10, 5),
+            borderwidth=0,
+        )
         style.map("Tool.TMenubutton", background=[("active", T.SURFACE_3)])
-        style.configure("Danger.TButton", background="#40232a", foreground=T.DANGER,
-                        padding=(10, 5))
+        style.configure("Danger.TButton", background="#40232a", foreground=T.DANGER, padding=(10, 5))
         style.map("Danger.TButton", background=[("active", "#5a2b34")])
-        style.configure("Small.TButton", padding=(5, 2),
-                        font=(T.FONT, 8), background=T.SURFACE_2)
+        style.configure("Small.TButton", padding=(5, 2), font=(T.FONT, 8), background=T.SURFACE_2)
         style.map("Small.TButton", background=[("active", T.SURFACE_3)])
-        style.configure("Group.TLabel", background=BG, foreground=T.MUTED,
-                        font=(T.FONT, 8))
-        style.configure("Sidebar.Treeview", background=T.SURFACE,
-                        fieldbackground=T.SURFACE, foreground=T.TEXT,
-                        rowheight=30, borderwidth=0, font=(T.FONT, 9))
-        style.map("Sidebar.Treeview",
-                  background=[("selected", T.SELECTION)],
-                  foreground=[("selected", "#ffffff")])
-        style.configure("TEntry", fieldbackground=T.SURFACE_2, foreground=T.TEXT,
-                        bordercolor=T.BORDER, insertcolor=T.ACCENT, padding=(8, 5))
-        style.configure("TCombobox", fieldbackground=T.SURFACE_2, background=T.SURFACE_2,
-                        foreground=T.TEXT, arrowcolor=T.MUTED,
-                        selectbackground=T.SURFACE_2, selectforeground=T.TEXT,
-                        bordercolor=T.BORDER, padding=(6, 4))
-        style.map("TCombobox",
-                  fieldbackground=[("readonly", T.SURFACE_2)],
-                  foreground=[("readonly", T.TEXT)],
-                  selectbackground=[("readonly", T.SURFACE_2)],
-                  selectforeground=[("readonly", T.TEXT)])
+        style.configure("Group.TLabel", background=BG, foreground=T.MUTED, font=(T.FONT, 8))
+        style.configure(
+            "Sidebar.Treeview",
+            background=T.SURFACE,
+            fieldbackground=T.SURFACE,
+            foreground=T.TEXT,
+            rowheight=30,
+            borderwidth=0,
+            font=(T.FONT, 9),
+        )
+        style.map(
+            "Sidebar.Treeview",
+            background=[("selected", T.SELECTION)],
+            foreground=[("selected", "#ffffff")],
+        )
+        style.configure(
+            "TEntry",
+            fieldbackground=T.SURFACE_2,
+            foreground=T.TEXT,
+            bordercolor=T.BORDER,
+            insertcolor=T.ACCENT,
+            padding=(8, 5),
+        )
+        style.configure(
+            "TCombobox",
+            fieldbackground=T.SURFACE_2,
+            background=T.SURFACE_2,
+            foreground=T.TEXT,
+            arrowcolor=T.MUTED,
+            selectbackground=T.SURFACE_2,
+            selectforeground=T.TEXT,
+            bordercolor=T.BORDER,
+            padding=(6, 4),
+        )
+        style.map(
+            "TCombobox",
+            fieldbackground=[("readonly", T.SURFACE_2)],
+            foreground=[("readonly", T.TEXT)],
+            selectbackground=[("readonly", T.SURFACE_2)],
+            selectforeground=[("readonly", T.TEXT)],
+        )
         style.configure("TCheckbutton", background=BG, foreground=T.MUTED)
         style.configure("TNotebook", background=T.SURFACE, borderwidth=0)
-        style.configure("TNotebook.Tab", background=T.SURFACE_2, foreground=T.MUTED,
-                        padding=(12, 5), font=(T.FONT, 9))
-        style.map("TNotebook.Tab", background=[("selected", T.SURFACE_3)],
-                  foreground=[("selected", T.TEXT)])
-        style.configure("TProgressbar", background=T.ACCENT, troughcolor=T.SURFACE_2,
-                        borderwidth=0, thickness=4)
-        style.configure("Vertical.TScrollbar", background=T.SURFACE_3,
-                        troughcolor=T.BG, borderwidth=0, arrowsize=0, width=8)
-        style.configure("Horizontal.TScrollbar", background=T.SURFACE_3,
-                        troughcolor=T.BG, borderwidth=0, arrowsize=0)
+        style.configure(
+            "TNotebook.Tab",
+            background=T.SURFACE_2,
+            foreground=T.MUTED,
+            padding=(12, 5),
+            font=(T.FONT, 9),
+        )
+        style.map(
+            "TNotebook.Tab", background=[("selected", T.SURFACE_3)], foreground=[("selected", T.TEXT)]
+        )
+        style.configure(
+            "TProgressbar", background=T.ACCENT, troughcolor=T.SURFACE_2, borderwidth=0, thickness=4
+        )
+        style.configure(
+            "Vertical.TScrollbar",
+            background=T.SURFACE_3,
+            troughcolor=T.BG,
+            borderwidth=0,
+            arrowsize=0,
+            width=8,
+        )
+        style.configure(
+            "Horizontal.TScrollbar",
+            background=T.SURFACE_3,
+            troughcolor=T.BG,
+            borderwidth=0,
+            arrowsize=0,
+        )
 
     # ------------------------------------------------------------------- UI
     def _on_table_selection(self, _ids: set[int]) -> None:
@@ -294,102 +388,69 @@ class SteamZhApp:
     def _selected_appid(self) -> int | None:
         if not hasattr(self, "table"):
             return None
-        ids = self.table.selected_ids()
+        ids = self.table.selected_ids() or self.table.checked_ids()
         return next(iter(ids)) if len(ids) == 1 else None
 
-    def refresh_inspector(self) -> None:
-        if not hasattr(self, "name_source_text") or not self.ctx:
+    def refresh_inspector(self):
+        if not hasattr(self, "details") or not self.ctx:
             return
         appid = self._selected_appid()
-        if appid is None:
-            self.name_source_text.delete("1.0", "end")
-            self.name_source_text.insert("end", "在表格中选择一个游戏查看译名参考源。")
-            self.name_choice["values"] = []
-            self._inspector_candidates = []
-            return
-        game = self.games_by_id.get(appid)
-        if not game:
-            return
-        rec = self.ctx.state.get_app(appid)
-        candidates = rec.get("name_candidates") or []
-        if not isinstance(candidates, list):
-            candidates = []
-        self._inspector_candidates = [c for c in candidates if isinstance(c, dict)]
-        self.name_source_text.delete("1.0", "end")
-        self.name_source_text.insert(
-            "end",
-            "参考源：\n"
-            f"Steam 商店  https://store.steampowered.com/app/{appid}/\n"
-            f"SteamDB    https://steamdb.info/app/{appid}/\n"
-            f"3DM        https://so.3dmgame.com/?keyword={game.name}\n"
-            "小黑盒      https://www.xiaoheihe.cn/\n\n",
-        )
-        if not self._inspector_candidates:
-            self.name_source_text.insert(
-                "end",
-                f"当前：{rec.get('zh_name') or '（无）'}\n"
-                f"来源：{rec.get('source') or '未翻译'}\n\n"
-                "还没有多来源候选；点下方“获取参考译名”联网获取。",
-            )
-            self.name_choice["values"] = []
-            self.name_choice_var.set("")
-        else:
-            values = []
-            for i, c in enumerate(self._inspector_candidates, 1):
-                label = c.get("label") or c.get("source") or ""
-                name = c.get("name") or ""
-                conf = float(c.get("confidence") or 0)
-                url = c.get("url") or ""
-                self.name_source_text.insert(
-                    "end", f"{i}. {label}  {conf*100:.0f}%\n   {name}\n   {url}\n"
-                )
-                values.append(f"{i}. {label} | {name} | {conf*100:.0f}%")
-            self.name_choice["values"] = values
-            if values and self.name_choice_var.get() not in values:
-                self.name_choice_var.set(values[0])
-        errors = rec.get("name_provider_errors") or []
-        if errors:
-            self.name_source_text.insert("end", "\n未返回译名的来源：\n")
-            for err in errors[:10]:
-                self.name_source_text.insert("end", f"- {err}\n")
+        rows = self.table.rows
+        row = next((r for r in rows if r.appid == appid), None)
+        if row is None and not self.table.active_ids() and rows:
+            row = rows[0]
+        rec = self.ctx.state.get_app(row.appid) if row else {}
+        candidates = [item for item in rec.get("name_candidates") or [] if isinstance(item, dict)]
+        if candidates != self._inspector_candidates:
+            self.details.choice = 0
+        self._inspector_candidates = candidates
+        self.details.show(row)
 
     def _fetch_selected_sources(self) -> None:
-        appid = self._selected_appid()
-        if appid is None or not self.ctx or appid in self._source_loading:
+        appid = self.details.appid
+        if self.busy or appid is None or not self.ctx or appid in self._source_loading:
             return
         game = self.games_by_id.get(appid)
         if not game:
             return
+        ctx = self.ctx
         self._source_loading.add(appid)
+        self.details.draw()
         proxy = str(self.settings.get("proxy") or "").strip() or None
 
         def work():
             try:
                 res = providers.fetch_name_candidates(
-                    game, network=True, proxy=proxy,
+                    game,
+                    network=bool(self.settings.get("use_network", True)),
+                    proxy=proxy,
                     priority_order=self.settings.get("source_priority"),
                 )
-                self.ctx.state.get_app(appid)["name_candidates"] = providers.candidate_dicts(res)
-                self.ctx.state.get_app(appid)["name_provider_errors"] = list(res.errors)
-                self.ctx.state.save()
-                self.bus.put(("name_candidates", (appid, res)))
+                if ctx is self.ctx:
+                    ctx.state.get_app(appid)["name_candidates"] = providers.candidate_dicts(res)
+                    ctx.state.get_app(appid)["name_provider_errors"] = list(res.errors)
+                    ctx.state.save()
+
             except Exception as exc:
                 self.bus.put(("log", f"获取译名失败：{exc}"))
             finally:
                 self._source_loading.discard(appid)
+                self.bus.put(("name_candidates", (appid, None)))
 
         threading.Thread(target=work, daemon=True).start()
 
     def _use_selected_candidate(self) -> None:
-        appid = self._selected_appid()
+        if self.busy:
+            return
+        appid = self.details.appid
         if appid is None or not self.ctx:
             return
-        idx = self.name_choice.current()
+        idx = self.details.choice
         if idx < 0 or idx >= len(self._inspector_candidates):
             return
         c = self._inspector_candidates[idx]
         rec = self.ctx.state.get_app(appid)
-        rec["zh_name"] = str(c.get("name") or "")
+        stage_name(rec, str(c.get("name") or ""))
         rec["source"] = str(c.get("source") or "manual")
         rec["source_url"] = str(c.get("url") or "")
         rec["name_selected_source"] = rec["source"]
@@ -399,15 +460,15 @@ class SteamZhApp:
         rec["detail"] = f"手动选择：{c.get('label') or rec['source']}"
         self.ctx.state.save()
         self.refresh_table()
-        self.refresh_inspector()
+        self.refresh_sidebar()
         self._append_log(f"已选择译名：{rec['zh_name']}（{rec['source']}）")
 
     def _open_selected_source(self) -> None:
-        idx = self.name_choice.current()
+        idx = self.details.choice
         if idx < 0 or idx >= len(self._inspector_candidates):
             return
         url = str(self._inspector_candidates[idx].get("url") or "")
-        if url:
+        if url.lower().startswith(("https://", "http://")):
             webbrowser.open(url)
 
     def _fetch_selected_categories(self) -> None:
@@ -421,7 +482,9 @@ class SteamZhApp:
 
         def work():
             try:
-                evidence = providers.load_category_evidence(game, network=True, proxy=proxy)
+                evidence = providers.load_category_evidence(
+                    game, network=bool(self.settings.get("use_network", True)), proxy=proxy
+                )
                 game.category_evidence = evidence
                 self.bus.put(("category_evidence", (appid, evidence)))
             except Exception as exc:
@@ -443,8 +506,12 @@ class SteamZhApp:
             extra_names=[str(rec.get("orig_name") or "")],
         )
         category_state.set_categories(
-            rec, res.categories, source="auto", scores=res.scores,
-            reasons=res.reasons, locked=False,
+            rec,
+            res.categories,
+            source="auto",
+            scores=res.scores,
+            reasons=res.reasons,
+            locked=False,
         )
         rec["category_confidence"] = {k: round(v, 3) for k, v in res.scores.items()}
         self.ctx.state.save()
@@ -453,32 +520,76 @@ class SteamZhApp:
         self.refresh_inspector()
         self._append_log(f"宸叉寜鍙傝€冩簮閲嶆柊分类 {game.name}")
 
-    def _build_filters(self, parent: tk.Frame) -> None:
-        tk.Label(parent, text="搜索", bg=BG, fg=MUTED).pack(side="left")
+    def _build_filters(self, parent):
+        self.filter_var = tk.StringVar(value="全部")
+        self.category_var = tk.StringVar(value="全部分类")
+        self.pane_button = Action(
+            parent, "", self._toggle_inspector, icon="pane", nav=True, width=36, height=34
+        )
+        self.pane_button.active = True
+        self.pane_button.pack(side="right", padx=(6, 0))
+        self.cat_combo = AnimatedSelect(
+            parent, self.category_var, ["全部分类"], command=self._filter_changed, width=117
+        )
+        self.cat_combo.pack(side="right", padx=(8, 0))
+        combo = AnimatedSelect(
+            parent, self.filter_var, STATUS_FILTERS, command=self._filter_changed, width=105
+        )
+        combo.pack(side="right", padx=(8, 0))
         self.search_var = tk.StringVar()
-        self.search_var.trace_add("write", lambda *_: self._schedule_table_refresh())
-        search_field = RoundedField(parent, width=220, height=32)
-        search_field.pack(side="left", padx=(6, 12))
+        field = RoundedField(parent, height=34, width=170)
+        field.pack(side="left", fill="x", expand=True)
+        tk.Label(field.inner, bg=PANEL2, fg=MUTED, text=ICONS["search"], font=(T.ICON, -14)).pack(
+            side="left", padx=(9, 5)
+        )
         entry = tk.Entry(
-            search_field.inner, textvariable=self.search_var, bg=PANEL2, fg=FG,
-            insertbackground=FG, relief="flat", bd=0,
+            field.inner,
+            textvariable=self.search_var,
+            bg=PANEL2,
+            fg=FG,
+            font=(T.FONT, -13),
+            insertbackground=FG,
+            relief="flat",
+            bd=0,
         )
         self.search_entry = entry
-        entry.pack(fill="both", expand=True, padx=1, pady=1)
-        tk.Label(parent, text="状态", bg=BG, fg=MUTED).pack(side="left")
-        self.filter_var = tk.StringVar(value="全部")
-        status_combo = AnimatedSelect(parent, self.filter_var, STATUS_FILTERS,
-                                      command=self.refresh_table, width=96)
-        status_combo.pack(side="left", padx=(4, 8))
-        tk.Label(parent, text="收藏集", bg=BG, fg=MUTED).pack(side="left")
-        self.category_var = tk.StringVar(value="全部分类")
-        self.cat_combo = AnimatedSelect(parent, self.category_var, ["全部分类"],
-                                        command=self.refresh_table, width=150)
-        self.cat_combo.pack(side="left", padx=(4, 8))
-        self.installed_var = tk.BooleanVar(value=False)
-        ToggleSwitch(parent, self.installed_var, command=self.refresh_table).pack(
-            side="left", padx=(2, 4))
-        tk.Label(parent, text="仅已安装", bg=BG, fg=MUTED).pack(side="left", padx=(0, 8))
+        clear = tk.Label(field.inner, bg=PANEL2, fg=MUTED, text="×", cursor="hand2", font=(T.FONT, -17))
+        clear.bind("<Button-1>", lambda e: self.search_var.set(""))
+        hint = tk.Label(entry, bg=PANEL2, fg=T.DIM, text="搜索游戏或 AppID", font=(T.FONT, -13))
+        hint.bind("<Button-1>", self._focus_search)
+
+        def update(*args):
+            if self.search_var.get() or entry.focus_get() == entry:
+                hint.place_forget()
+            else:
+                hint.place(x=0, rely=0.5, anchor="w")
+            if self.search_var.get():
+                clear.pack(side="right", padx=5, before=entry)
+            else:
+                clear.pack_forget()
+
+        entry.pack(side="left", fill="both", expand=True, padx=3)
+        entry.bind("<FocusIn>", update)
+        entry.bind("<FocusOut>", update)
+        entry.bind("<Escape>", lambda e: self.search_var.set(""))
+        self.search_var.trace_add("write", update)
+        self.search_var.trace_add("write", lambda *_: self._schedule_table_refresh())
+        update()
+
+    def _filter_changed(self):
+        category = self.category_var.get()
+        self._collection_name = "" if category == "全部分类" else category
+        self.sidebar.selected = (
+            "collection:" + category
+            if self._collection_name
+            else next(
+                (k for k, title, count in self.sidebar.rows if title == self.filter_var.get()),
+                "all" if self.filter_var.get() == "全部" else None,
+            )
+        )
+        self.sidebar.draw()
+        self.table.scroll_to_top()
+        self.refresh_table()
 
     # ------------------------------------------------------------- logging
     def log(self, message: str) -> None:
@@ -492,36 +603,31 @@ class SteamZhApp:
         if hasattr(self, "log_text"):
             self.log_text.insert("end", f"[{stamp}] {message}\n")
             self.log_text.see("end")
-        if not self.log_visible and any(k in message for k in ("失败", "错误", "异常")):
+        if not self.log_visible and re.search(r"(?:失败|错误|异常)(?![：: ]*0\b)", message):
             self._toggle_log(force=True)
 
     def _toggle_log(self, force: bool = False) -> None:
-        animator = getattr(self, "_log_animator", None)
-        if self.log_visible and not force:
-            self.log_visible = False
-            self.log_toggle_btn.configure(text="日志")
-            if animator is None:
+        self.log_visible = force or not self.log_visible
+        self.log_toggle_btn.configure(text="收起日志" if self.log_visible else "操作日志")
+        start = self._log_height
+        target = 178 if self.log_visible else 0
+        if self.log_visible:
+            self.log_frame.lift()
+
+        def update(t):
+            self._log_height = round(start + (target - start) * t)
+            if self._log_height:
+                self.log_frame.place(
+                    relx=0, rely=1.0, anchor="sw", relwidth=1.0, height=self._log_height
+                )
+            else:
                 self.log_frame.place_forget()
-                return
-            def shrink(t):
-                h = max(0, int(178 * (1 - t)))
-                self.log_frame.place(relx=0, rely=1.0, anchor="sw", relwidth=1.0, height=h)
-            animator.animate(200, shrink, self.log_frame.place_forget)
-            return
-        self.log_visible = True
-        self.log_toggle_btn.configure(text="收起日志")
-        self.log_frame.place(relx=0, rely=1.0, anchor="sw", relwidth=1.0, height=0)
-        self.log_frame.lift()
-        if animator is None:
-            self.log_frame.place(relx=0, rely=1.0, anchor="sw", relwidth=1.0, height=178)
-            return
-        def grow(t):
-            self.log_frame.place(relx=0, rely=1.0, anchor="sw", relwidth=1.0,
-                                 height=int(178 * t))
-        animator.animate(220, grow)
+
+        self._log_animator.animate(170, update, spatial=True)
 
     # --------------------------------------------------------------- tasks
     def _poll_bus(self) -> None:
+        progress = None
         try:
             while True:
                 kind, payload = self.bus.get_nowait()
@@ -529,22 +635,23 @@ class SteamZhApp:
                     self._append_log(payload)
                 elif kind == "progress":
                     cur, total, msg = payload
-                    if total:
-                        self.progress.configure(mode="determinate", maximum=total, value=cur)
-                    else:
-                        self.progress.configure(mode="indeterminate")
-                        self.progress.start(12)
+                    progress = cur, total
                     if msg:
                         self.header_status.set(msg)
                         self.status_var.set(msg)
                 elif kind == "task_done":
+                    progress = None
                     name, result = payload
                     self._task_finished(name, result, None)
                 elif kind == "task_error":
+                    progress = None
                     name, exc, tb = payload
                     self._task_finished(name, None, (exc, tb))
                 elif kind == "status":
                     self.header_status.set(payload)
+                elif kind == "source_probe":
+                    dialog, msg = payload
+                    dialog.finish_probe(msg)
                 elif kind == "name_candidates":
                     _appid, _res = payload
                     self.refresh_inspector()
@@ -557,18 +664,17 @@ class SteamZhApp:
                     self._on_originals_error(str(payload))
         except queue.Empty:
             pass
+        if progress and self.busy:
+            self.progress.report(*progress)
         self.root.after(120, self._poll_bus)
 
     def _set_busy(self, busy: bool) -> None:
         self.busy = busy
-        state = "disabled" if busy else "normal"
-        for b in self.buttons.values():
-            b.configure(state=state)
         self.cancel_btn.configure(state="normal" if busy else "disabled")
         if hasattr(self, "cancel_btn2"):
             self.cancel_btn2.configure(state="normal" if busy else "disabled")
         self._update_undo_button()
-        self._set_workspace(self.workspace, initial=True)
+        self._update_action_state()
 
     def _update_undo_button(self) -> None:
         if "undo_batch" not in self.buttons:
@@ -579,9 +685,10 @@ class SteamZhApp:
     def run_task(self, name: str, func) -> None:
         if self.busy:
             return
+        self._active_task = name
+        self.cancel_flag = False
         self._set_busy(True)
-        self.progress.configure(mode="indeterminate", value=0)
-        self.progress.start(12)
+        self.progress.report()
 
         def worker():
             try:
@@ -594,35 +701,21 @@ class SteamZhApp:
         threading.Thread(target=worker, daemon=True).start()
 
     def _task_finished(self, name: str, result, error) -> None:
-        self.progress.stop()
-        self.progress.configure(mode="determinate", value=0)
+        self.progress.reset()
+        self._active_task = ""
         self._set_busy(False)
         if error:
             exc, tb = error
-            if name == "prepare_undo":
-                self._undo_after_prepare = False
+            if name == "originals":
+                self._originals_running = False
+                self.refresh_table()
             self._append_log(f"操作失败：{exc}")
             self._append_log(tb.strip().splitlines()[-1] if tb else "")
             messagebox.showerror("操作失败", str(exc), parent=self.root)
             self.update_status()
             return
-        if name == "prepare_undo":
-            should_continue = self._undo_after_prepare
-            self._undo_after_prepare = False
-            self.refresh_table()
-            self.refresh_inspector()
-            self._append_log(
-                "中文商店原名准备完成："
-                f"列表内可恢复 {result.tracked_restorable}，"
-                f"缓存额外 {result.untracked_restorable}，"
-                f"相同/跳过 {result.natural_skipped}，"
-                f"未知 {result.unknown_skipped}"
-            )
-            if should_continue:
-                self.on_undo_all(getattr(self, "_pending_undo_mode", "both"))
-            else:
-                self.update_status()
-            return
+        if name in {"load", "restore", "import_backup", "collection_action", "plan_apply"}:
+            self.last_batch_snapshot = None
         if name == "load":
             drift = None
             if isinstance(result, tuple) and len(result) == 2:
@@ -639,9 +732,11 @@ class SteamZhApp:
                 self._append_log(f"缓存警告：{warning}")
             self.update_status()
             self._append_log("已跳过启动时自动获取原名；需要时请点“工具 → 补全原名”。")
-            self._append_log("扫描完成，不会自动翻译；需要时请点击“自动翻译”。")
+            if not self.settings.get("auto_translate_new"):
+                self._append_log("扫描完成，需要时请点击“自动翻译”。")
             self._on_drift_scan(drift)
-            self._maybe_auto_translate_new()
+            if not self.busy:
+                self._maybe_auto_translate_new()
         elif name == "guard_repair":
             res = result
             self._append_log(res.summary())
@@ -649,8 +744,7 @@ class SteamZhApp:
                 self._append_log("名称已回写，Steam 下次启动时会显示中文名。")
             if res.need_close:
                 self._append_log(
-                    "Steam 正在占用 appinfo 缓存；打开“工具 → 检查名称覆盖”"
-                    "可选择关闭 Steam 后修复。"
+                    "Steam 正在占用 appinfo 缓存；打开“工具 → 检查名称覆盖”可选择关闭 Steam 后修复。"
                 )
             for warning in res.warnings[:5]:
                 self._append_log(f"名称回写提示：{warning}")
@@ -666,23 +760,22 @@ class SteamZhApp:
             service.auto_categorize(self.ctx)
             self.refresh_table()
             self.refresh_sidebar()
-            self._append_log("启动自动翻译完成")
+            self._append_log("启动自动翻译已取消" if self.cancel_flag else "启动自动翻译完成")
             self.update_status()
         elif name == "translate":
             self.refresh_table()
             self.refresh_sidebar()
             self.update_status()
-            c = service.counts(self.ctx)
-            self._append_log(
-                f"翻译完成：官方 {c['official']}，词典 {c['dictionary']}，"
-                f"社区 {c.get('community', 0)}，机翻 {c['machine']}，待翻译 {c['missing']}"
+            scope = self._translate_scope
+            c = service.counts(self.ctx, games=scope)
+            title = "翻译已取消" if self.cancel_flag else "翻译完成"
+            summary = (
+                f"本次范围 {len(scope)} 款 · 当前结果\n"
+                f"官方 {c['official']} · 词典 {c['dictionary']} · 手动 {c['manual']} · "
+                f"商店 {c['steam']} · 社区 {c['community']} · 机翻 {c['machine']} · 待翻译 {c['missing']}"
             )
-            messagebox.showinfo(
-                "翻译完成",
-                f"官方 {c['official']} · 词典 {c['dictionary']} · "
-                f"社区 {c.get('community', 0)} · 机翻 {c['machine']} · 待翻译 {c['missing']}",
-                parent=self.root,
-            )
+            self._append_log(f"{title} · {summary}")
+            messagebox.showinfo(title, summary, parent=self.root)
         elif name == "categorize":
             self.refresh_table()
             self.refresh_sidebar()
@@ -694,15 +787,19 @@ class SteamZhApp:
             self.refresh_table()
             self.refresh_sidebar()
             self.update_status()
+            if ver and (ver.cache_missing_after_restart or ver.verify_failed):
+                res.cache_ready = False
+                res.cache_missing_after_restart |= ver.cache_missing_after_restart
+                res.drifted = ver.drifted
+                res.verify_failed = sorted(set(res.verify_failed) | set(ver.verify_failed))
             msg = apply.describe_result(res, mode)
             if ver:
                 if getattr(ver, "cache_missing_after_restart", False):
                     msg += "\n\n重启后仍未读到 appinfo 缓存；稍后可用“检查名称覆盖”补写。"
                 else:
-                    msg += (
-                        "\n\n重启后校验："
-                        f"名称 {ver.verified_names} 个，ACF {ver.verified_acfs} 个。"
-                    )
+                    msg += f"\n\n重启后校验：名称 {ver.verified_names} 个，ACF {ver.verified_acfs} 个。"
+                    if len(ver.verify_failed) > len(ver.drifted):
+                        msg += f"\n另有 {len(ver.verify_failed) - len(ver.drifted)} 个已应用的游戏不在缓存中。"
                     if getattr(ver, "drifted", []):
                         msg += (
                             f"\n有 {len(ver.drifted)} 个名称被 Steam 覆盖，"
@@ -710,7 +807,12 @@ class SteamZhApp:
                         )
                 if getattr(ver, "warnings", []):
                     msg += "\n" + "\n".join(ver.warnings[:5])
-            if getattr(res, "cache_missing_after_restart", False):
+            if (
+                res.cache_missing_after_restart
+                or res.verify_failed
+                or res.warnings
+                or (ver and (ver.verify_failed or ver.warnings or ver.cache_missing_after_restart))
+            ):
                 messagebox.showwarning("应用结果需检查", msg, parent=self.root)
             else:
                 messagebox.showinfo("应用完成", msg, parent=self.root)
@@ -733,16 +835,26 @@ class SteamZhApp:
                 f"删除分类收藏集 {res.collections_deleted} 个。"
             )
             if getattr(res, "names_skipped", 0):
-                msg += f"\n另有 {res.names_skipped} 个原名未知，名称未恢复。"
-            messagebox.showinfo("复原完成", msg, parent=self.root)
+                msg += f"\n另有 {res.names_skipped} 个改名前快照或缓存缺失，名称未恢复。"
+            if res.warning or res.names_skipped:
+                msg += "\n" + "\n".join(res.warning[:5])
+                messagebox.showwarning("复原结果需检查", msg, parent=self.root)
+            else:
+                messagebox.showinfo("复原完成", msg, parent=self.root)
             self._append_log(msg.replace("\n", " "))
         elif name == "autofix":
             res, ver = result
             self.refresh_table()
             self.refresh_sidebar()
             self.update_status()
-            self._append_log(f"修复完成：写入 {res.names_applied} 个名称")
-            messagebox.showinfo("修复完成", f"写入 {res.names_applied} 个名称。", parent=self.root)
+            msg = (
+                apply.describe_result(res, "names")
+                if res.names_expected or res.warnings
+                else "没有需要回写的已应用名称。"
+            )
+            self._append_log(msg)
+            show = messagebox.showwarning if res.verify_failed or res.warnings else messagebox.showinfo
+            show("修复结果", msg, parent=self.root)
         elif name == "restore":
             self.refresh_table()
             self.refresh_sidebar()
@@ -763,8 +875,13 @@ class SteamZhApp:
             self._append_log(f"已导出：{result}")
             messagebox.showinfo("导出完成", f"已导出到：\n{result}", parent=self.root)
         elif name == "collection_action":
-            self.refresh_table()
+            if self._collection_target is not None:
+                self._collection_name = self._collection_target
+                self.filter_var.set("全部")
+                self.search_var.set("")
+            self.category_var.set(self._collection_name or "全部分类")
             self.refresh_sidebar()
+            self._filter_changed()
             self.update_status()
             self._append_log(f"收藏集操作完成：{result}")
             messagebox.showinfo("收藏集已更新", str(result), parent=self.root)
@@ -774,12 +891,14 @@ class SteamZhApp:
             self.refresh_sidebar()
             self.refresh_inspector()
             self.update_status()
-            self._append_log(f"分类方案已应用：{result}")
-            messagebox.showinfo("方案已应用", f"已应用分类方案：\n{result}", parent=self.root)
+            summary = f"更新 {result['changed']} 个收藏集，新建 {result['created']} 个。\n备份位置：{result['backup']}"
+            self._append_log(f"分类方案已应用：{summary}")
+            messagebox.showinfo("方案已应用", summary, parent=self.root)
             toast(self, "分类方案已应用", "success")
         elif name == "fetch_desc":
             self.refresh_table()
-            self._append_log(f"简介补全完成：{result}")
+            status = "已取消" if self.cancel_flag else "完成"
+            self._append_log(f"简介补全{status}，本次补全 {result} 款")
             self.update_status()
         elif name == "originals":
             self._originals_running = False
@@ -789,40 +908,33 @@ class SteamZhApp:
             self.update_status()
             if result is not None:
                 self._append_log(
-                    f"原名准备完成：列表内可恢复 {getattr(result, 'tracked_restorable', 0)}，"
-                    f"缓存额外 {getattr(result, 'untracked_restorable', 0)}，"
-                    f"未知 {getattr(result, 'unknown_skipped', 0)}"
+                    f"本次查询 {result.fetched} 个原名，核实 {result.repaired} 个，"
+                    f"仍未核实 {len(result.pending)} 个"
                 )
         self.update_status()
 
     def refresh_sidebar(self) -> None:
         if not hasattr(self, "sidebar"):
             return
-        selected = self.sidebar.selection()
-        self.sidebar.delete(*self.sidebar.get_children())
         if not self.ctx:
             return
         games = self.ctx.games
         recs = self.ctx.state
         total = len(games)
         translated = sum(
-            1 for g in games
+            1
+            for g in games
             if str(recs.get_app(g.appid).get("zh_name") or "").strip()
             and str(recs.get_app(g.appid).get("source") or "") != "original"
             and not recs.get_app(g.appid).get("skipped")
         )
-        restored = sum(
-            1 for g in games
-            if str(recs.get_app(g.appid).get("source") or "") == "original"
-            and (not str(recs.get_app(g.appid).get("zh_name") or "").strip()
-                 or str(recs.get_app(g.appid).get("zh_name") or "") == str(recs.get_app(g.appid).get("orig_name") or ""))
-        )
-        pending_restore = sum(
-            1 for g in games
-            if str(recs.get_app(g.appid).get("source") or "") == "original"
-            and str(recs.get_app(g.appid).get("zh_name") or "").strip()
-            and str(recs.get_app(g.appid).get("zh_name") or "") != str(recs.get_app(g.appid).get("orig_name") or "")
-        )
+        originals = [
+            recs.get_app(g.appid)
+            for g in games
+            if recs.get_app(g.appid).get("source") == "original" and not recs.is_skipped(g.appid)
+        ]
+        restored = sum(1 for rec in originals if undo.is_restored(rec))
+        pending_restore = len(originals) - restored
         skipped = sum(1 for g in games if recs.get_app(g.appid).get("skipped"))
         missing = total - translated - restored - pending_restore - skipped
         applied = sum(1 for g in games if recs.get_app(g.appid).get("applied"))
@@ -832,10 +944,7 @@ class SteamZhApp:
             live_collections = collection_plan.read_live_collections(self.ctx)
         except Exception:
             live_collections = []
-        collection_counts = {
-            item.name: len(set(item.appids) & local_ids)
-            for item in live_collections
-        }
+        collection_counts = {item.name: len(set(item.appids) & local_ids) for item in live_collections}
         if hasattr(self, "cat_combo"):
             values = ["全部分类"] + [item.name for item in live_collections]
             self.cat_combo.configure(values=values)
@@ -845,76 +954,58 @@ class SteamZhApp:
         for item in live_collections:
             covered |= set(item.appids)
         uncategorized = sum(1 for g in games if g.appid not in covered)
-        self._sidebar_rows = []
-        def add(iid: str, text: str, tags: tuple[str, ...] = ()) -> None:
-            self.sidebar.insert("", "end", iid=iid, text=text, tags=tags)
-            self._sidebar_rows.append(iid)
-        add("all", f"全部游戏   {total}")
-        add("translated", f"已翻译   {translated}")
-        add("missing", f"待翻译   {missing}")
-        add("pending_restore", f"待复原   {pending_restore}")
-        add("original", f"已复原   {restored}")
-        add("skipped", f"已跳过   {skipped}")
-        add("applied", f"已应用   {applied}")
-        add("installed", f"已安装   {installed}")
-        add("uncategorized", f"未分类   {uncategorized}")
-        add("section:collections", "Steam 收藏集", ("section",))
-        for item in live_collections:
-            add(f"collection:{item.name}", f"● {item.name}   {collection_counts.get(item.name, 0)}")
-        self.sidebar.tag_configure("section", foreground="#5f7180")
-        for iid in selected:
-            if self.sidebar.exists(iid):
-                try:
-                    self.sidebar.selection_set(iid)
-                except Exception:
-                    pass
+        self.sidebar.set_rows(
+            [
+                (None, "游戏库", ""),
+                ("all", "全部游戏", total),
+                ("installed", "已安装", installed),
+                ("translated", "已翻译", translated),
+                ("missing", "待翻译", missing),
+                ("applied", "已应用", applied),
+                *(
+                    row
+                    for row in (
+                        ("skipped", "已跳过", skipped),
+                        ("pending_restore", "待复原", pending_restore),
+                        ("original", "已复原", restored),
+                    )
+                    if row[2] or row[1] == self.filter_var.get()
+                ),
+                (None, "Steam 收藏集", ""),
+                ("categorized", "已分类", total - uncategorized),
+                ("uncategorized", "未分类", uncategorized),
+                *(("collection:" + name, name, n) for name, n in collection_counts.items()),
+            ]
+        )
+        if self._collection_name and self._collection_name not in collection_counts:
+            self._collection_name = ""
+            self.category_var.set("全部分类")
+            self.refresh_table()
+        self.overview.values = (
+            [
+                ("all", "全部游戏", total),
+                ("categorized", "已分类", total - uncategorized),
+                ("uncategorized", "未分类", uncategorized),
+                ("installed", "已安装", installed),
+            ]
+            if self.workspace == "categories"
+            else [
+                ("all", "全部游戏", total),
+                ("translated", "已翻译", translated),
+                ("missing", "待翻译", missing),
+                ("applied", "已应用", applied),
+            ]
+        )
+        self.overview.draw()
 
-    def _on_sidebar(self, _event=None) -> None:
-        if self._sidebar_guard or not hasattr(self, "sidebar"):
-            return
-        sel = self.sidebar.selection()
-        if not sel:
-            return
-        iid = str(sel[0])
-        if iid.startswith("section:"):
-            return
-        self._sidebar_guard = True
-        self._collection_filter = None
-        self._collection_name = ""
-        try:
-            if iid.startswith("collection:"):
-                name = iid[len("collection:"):]
-                try:
-                    live = {c.name: c for c in collection_plan.read_live_collections(self.ctx)}
-                except Exception:
-                    live = {}
-                item = live.get(name)
-                self._collection_filter = set(item.appids) if item else set()
-                self._collection_name = name
-                self.filter_var.set("全部")
-                self.category_var.set("全部分类")
-            elif iid == "all":
-                self.filter_var.set("全部"); self.category_var.set("全部分类"); self.installed_var.set(False)
-            elif iid == "translated":
-                self.filter_var.set("已翻译"); self.category_var.set("全部分类")
-            elif iid == "missing":
-                self.filter_var.set("待翻译"); self.category_var.set("全部分类")
-            elif iid == "pending_restore":
-                self.filter_var.set("待复原"); self.category_var.set("全部分类")
-            elif iid == "original":
-                self.filter_var.set("已复原"); self.category_var.set("全部分类")
-            elif iid == "skipped":
-                self.filter_var.set("已跳过"); self.category_var.set("全部分类")
-            elif iid == "applied":
-                self.filter_var.set("已应用"); self.category_var.set("全部分类")
-            elif iid == "installed":
-                self.filter_var.set("已安装"); self.category_var.set("全部分类"); self.installed_var.set(True)
-            elif iid == "uncategorized":
-                self.filter_var.set("未分类"); self.category_var.set("全部分类")
-            elif iid.startswith("cat:"):
-                self.category_var.set(iid[4:]); self.filter_var.set("全部")
-        finally:
-            self._sidebar_guard = False
+    def _on_sidebar(self, iid):
+        self._collection_name = iid.removeprefix("collection:") if iid.startswith("collection:") else ""
+        self.category_var.set(self._collection_name or "全部分类")
+        label = next((title for key, title, count in self.sidebar.rows if key == iid), "全部")
+        self.filter_var.set("全部" if self._collection_name or iid == "all" else label)
+        if self.search_var.get():
+            self.search_var.set("")
+        self.table.scroll_to_top()
         self.refresh_table()
 
     # --------------------------------------------------------------- table
@@ -922,7 +1013,8 @@ class SteamZhApp:
         if not hasattr(self, "table"):
             return
         active = self.table.active_ids()
-        self.sel_var.set(f"宸查€?{len(active)}" if active else "")
+        verb = "已勾选" if self.table.checked else "已选"
+        self.sel_var.set(f"{verb} {len(active)} 项" if active else "")
 
     def _schedule_table_refresh(self) -> None:
         if self._refresh_after is not None:
@@ -934,16 +1026,21 @@ class SteamZhApp:
 
     def _do_table_refresh(self) -> None:
         self._refresh_after = None
+        self.table.scroll_to_top()
         self.refresh_table()
 
     def refresh_table(self) -> None:
         if not self.ctx or not hasattr(self, "table"):
             return
+        if self._refresh_after is not None:
+            self.root.after_cancel(self._refresh_after)
+            self._refresh_after = None
+            self.table.scroll_to_top()
+        self.table.covers.set_root(self.ctx.env.root)
         self.table.set_profile(self.workspace)
         q = self.search_var.get().strip().lower()
         flt = self.filter_var.get()
         cat_filter = self.category_var.get()
-        only_installed = bool(self.installed_var.get())
         collection_map: dict[int, list[str]] = {}
         try:
             for item in collection_plan.read_live_collections(self.ctx):
@@ -957,40 +1054,55 @@ class SteamZhApp:
             zh = str(rec.get("zh_name") or "")
             src = str(rec.get("source") or "")
             cats = collection_map.get(g.appid, [])
-            orig_name = str(rec.get("orig_name") or "").strip()
             skipped = bool(rec.get("skipped"))
             if skipped:
                 status = "已跳过"
             elif src == "original":
-                status = "已复原" if not zh or zh == orig_name else "待复原"
+                status = "已复原" if undo.is_restored(rec) else "待复原"
             elif not zh:
                 status = "待翻译"
             elif rec.get("applied"):
                 status = "已应用"
             else:
                 status = "可应用"
-            hay = " ".join([g.name, zh, str(g.appid), " ".join(cats)]).lower()
+            hay = " ".join(
+                [g.name, str(rec.get("orig_name") or ""), zh, str(g.appid), " ".join(cats)]
+            ).lower()
             if q and q not in hay:
                 continue
             if flt == "已翻译" and (not zh or src == "original" or skipped):
                 continue
             if flt == "待翻译" and (zh or src == "original" or skipped):
                 continue
-            if flt == "已复原" and not (src == "original" and (not zh or zh == orig_name)):
+            if flt == "已复原" and status != "已复原":
                 continue
-            if flt == "待复原" and not (src == "original" and zh and zh != orig_name):
+            if flt == "待复原" and status != "待复原":
                 continue
             if flt == "已跳过" and not skipped:
                 continue
-            if flt not in ("全部", "已跳过") and skipped:
+            if (
+                flt not in ("全部", "已跳过", "已安装", "已拥有", "已分类", "未分类", "已应用")
+                and skipped
+            ):
+                continue
+            if flt == "已分类" and not cats:
                 continue
             if flt == "未分类" and cats:
                 continue
-            if flt == "机翻" and src != "machine":
+            if flt == "机翻" and src not in ("machine", "mymemory"):
                 continue
-            if flt == "官方/词典" and src not in ("official", "dictionary", "steam", "already", "steam_official"):
+            if flt == "官方/词典" and src not in (
+                "official",
+                "dictionary",
+                "steam",
+                "already",
+                "steam_official",
+                "steam_store",
+                "steam_china",
+                "steam_browse",
+            ):
                 continue
-            if flt == "手动" and src != "manual":
+            if flt == "手动" and src != "manual" and rec.get("name_selected_by") != "manual":
                 continue
             if flt == "已应用" and not rec.get("applied"):
                 continue
@@ -1000,38 +1112,43 @@ class SteamZhApp:
                 continue
             if cat_filter not in ("全部分类", "全部收藏集") and cat_filter not in cats:
                 continue
-            if self._collection_filter is not None and g.appid not in self._collection_filter:
-                continue
-            if only_installed and not g.installed:
-                continue
-            rows.append(ui_widgets.TableRow(
-                appid=g.appid,
-                zh=zh,
-                orig=(
-                    str(rec.get("orig_name") or "")
-                    or ("（正在获取原名…）" if g.appid in getattr(self.ctx, "originals_pending", set())
-                        else "（原名未知）")
-                ),
-                categories=cats,
-                source=SOURCE_LABEL.get(src, src or "待翻译"),
-                status=status,
-                installed=g.installed,
-                raw=g,
-            ))
+            rows.append(
+                ui_widgets.TableRow(
+                    appid=g.appid,
+                    zh=zh,
+                    orig=(
+                        str(rec.get("orig_name") or "")
+                        or (
+                            "（正在获取原名…）"
+                            if self._originals_running and g.appid in self.ctx.originals_pending
+                            else g.name
+                        )
+                    ),
+                    categories=cats,
+                    source=SOURCE_LABEL.get(src, src or "待翻译"),
+                    status=status,
+                    installed=g.installed,
+                    raw=g,
+                    local_name=not rec.get("orig_name")
+                    and not (self._originals_running and g.appid in self.ctx.originals_pending),
+                )
+            )
         if self.sort_key:
+
             def key(row: ui_widgets.TableRow):
                 if self.sort_key == "categories":
                     return " / ".join(row.categories).lower()
                 if self.sort_key == "game":
-                    return (row.zh + " " + row.orig).lower()
+                    return ((row.zh if self.workspace == "categories" else "") or row.orig).casefold()
                 return str(getattr(row, self.sort_key, "")).lower()
+
             rows.sort(key=key, reverse=self.sort_desc)
         self.table.sort_key = self.sort_key
         self.table.sort_desc = self.sort_desc
         self.table.set_rows(rows)
         self.count_var.set(
             f"显示 {len(rows)} / {len(self.ctx.games)} · 已应用 "
-            f"{sum(1 for r in self.ctx.state.apps.values() if r.get('applied'))}"
+            f"{sum(1 for g in self.ctx.games if self.ctx.state.get_app(g.appid).get('applied'))}"
         )
         self._update_selection_label()
 
@@ -1040,7 +1157,8 @@ class SteamZhApp:
             self.sort_desc = not self.sort_desc
         else:
             self.sort_key = column
-            self.sort_desc = True
+            self.sort_desc = False
+        self.table.scroll_to_top()
         self.refresh_table()
 
     def selected_appids(self) -> set[int]:
@@ -1049,6 +1167,8 @@ class SteamZhApp:
         return self.table.active_ids()
 
     def on_table_double(self, appid: int, column: str) -> None:
+        if self.busy:
+            return
         if not self.ctx:
             return
         game = self.games_by_id.get(appid)
@@ -1056,13 +1176,16 @@ class SteamZhApp:
             return
         rec = self.ctx.state.get_app(appid)
         if column == "categories":
-            self.on_add_to_collection()
+            self.on_add_to_collection({appid})
         else:
             NameEditDialog(self, game, rec)
 
     def on_table_context(self, event: tk.Event, appid: int) -> None:
-        menu = tk.Menu(self.root, tearoff=0, bg=PANEL2, fg=FG,
-                       activebackground="#2a475e", activeforeground=FG)
+        if self.busy:
+            return
+        menu = tk.Menu(
+            self.root, tearoff=0, bg=PANEL2, fg=FG, activebackground="#2a475e", activeforeground=FG
+        )
         menu.add_command(label="编辑名称", command=lambda: self._open_name(appid))
         rec = self.ctx.state.get_app(appid) if self.ctx else {}
         menu.add_command(
@@ -1070,27 +1193,38 @@ class SteamZhApp:
             command=lambda: self._toggle_skipped(appid),
         )
         menu.add_separator()
-        menu.add_command(label="翻译选中", command=self.on_translate)
-        menu.add_command(label="应用选中名称", command=lambda: self.on_apply(True, "names"))
+        scope = (
+            f"已勾选的 {len(self.table.checked)} 款"
+            if self.table.checked
+            else f"选中的 {len(self.table.selected)} 款"
+        )
+        menu.add_command(label=f"翻译{scope}", command=lambda: self.on_translate(selected=True))
+        menu.add_command(label=f"应用{scope}游戏的名称", command=lambda: self.on_apply(True, "names"))
         menu.add_separator()
-        menu.add_command(label="添加到收藏集…", command=self.on_add_to_collection)
-        menu.add_command(label="从当前收藏集移除", command=self.on_remove_from_collection)
+        menu.add_command(label=f"将{scope}添加到收藏集…", command=self.on_add_to_collection)
+        menu.add_command(label=f"从当前收藏集移除{scope}", command=self.on_remove_from_collection)
         try:
             menu.tk_popup(event.x_root, event.y_root)
         finally:
             menu.grab_release()
 
     def _open_name(self, appid: int) -> None:
+        if self.busy:
+            return
         g = self.games_by_id.get(appid)
         if g:
             NameEditDialog(self, g, self.ctx.state.get_app(appid))
 
     def _open_category(self, appid: int) -> None:
+        if self.busy:
+            return
         g = self.games_by_id.get(appid)
         if g:
             CategoryPickerDialog(self, g, self.ctx.state.get_app(appid))
 
     def _toggle_skipped(self, appid: int) -> None:
+        if self.busy:
+            return
         if not self.ctx:
             return
         rec = self.ctx.state.get_app(appid)
@@ -1098,34 +1232,50 @@ class SteamZhApp:
         self.ctx.state.save()
         self.refresh_table()
         self.refresh_inspector()
+        self.refresh_sidebar()
         self._append_log(("已跳过：" if rec["skipped"] else "已取消跳过：") + str(appid))
 
     def _skip_unknown_originals(self) -> int:
         if not self.ctx:
             return 0
-        changed = 0
-        for rec in self.ctx.state.apps.values():
-            orig = str(rec.get("orig_name") or "").strip()
-            if rec.get("skipped"):
-                continue
-            if orig and not rec.get("orig_unknown"):
-                continue
+        records = [self.ctx.state.get_app(g.appid) for g in self.ctx.games]
+        targets = [
+            r
+            for r in records
+            if not r.get("skipped")
+            and (not str(r.get("orig_name") or "").strip() or r.get("orig_unknown"))
+        ]
+        if not targets:
+            messagebox.showinfo("跳过未知原名", "库中没有需要跳过的游戏。", parent=self.root)
+            return 0
+        if not messagebox.askyesno(
+            "跳过未知原名",
+            f"将跳过全库中 {len(targets)} 款原名未核实的游戏，包括已翻译的游戏。\n"
+            "跳过后不再自动翻译、应用或复原这些游戏。可在“已跳过”中右键取消跳过。是否继续？",
+            parent=self.root,
+            default="no",
+        ):
+            return 0
+        for rec in targets:
             rec["skipped"] = True
-            changed += 1
-        if changed:
-            self.ctx.state.save()
-            self.refresh_table()
-            self.refresh_inspector()
-            self._append_log(f"已跳过 {changed} 个原名未知的游戏，后续不再查询/撤销它们")
-        return changed
+        self.ctx.state.save()
+        self.refresh_table()
+        self.refresh_sidebar()
+        self._append_log(f"已跳过 {len(targets)} 个原名未知的游戏")
+        return len(targets)
 
-    def on_translate(self) -> None:
+    def on_translate(self, selected=False) -> None:
         if not self.ctx or self.busy:
+            return
+        ids = self.selected_appids() if selected else None
+        games = [g for g in self.ctx.games if g.appid in ids] if selected else self.ctx.games
+        if not games:
+            messagebox.showinfo("未选择游戏", "请先在表格中选择游戏。", parent=self.root)
             return
         if not messagebox.askyesno(
             "自动翻译",
-            f"将为 {len(self.ctx.games)} 个条目补齐中文名。\n"
-            "官方名/词典优先；联网源可能较慢。是否继续？",
+            f"将为 {len(games)} 个条目补齐中文名。\n"
+            "按设置中的来源优先级查询，联网源可能较慢。是否继续？",
             parent=self.root,
         ):
             return
@@ -1135,17 +1285,19 @@ class SteamZhApp:
         self._append_log(f"开始翻译（联网：{'是' if use_network else '否'}）...")
 
         def work():
-            service.reset_undo_names(self.ctx, log=lambda m: self.bus.put(("log", m)))
+            service.reset_undo_names(self.ctx, appids=ids, log=lambda m: self.bus.put(("log", m)))
             return service.auto_translate(
-                self.ctx, use_network=use_network, proxy=proxy,
+                self.ctx,
+                games=games,
+                use_network=use_network,
+                proxy=proxy,
                 priority_order=self.settings.get("source_priority"),
-                progress=lambda i, n, name: self.bus.put(
-                    ("progress", (i, n, f"翻译 {i}/{n}: {name}"))
-                ),
+                progress=lambda i, n, name: self.bus.put(("progress", (i, n, f"翻译 {i}/{n}: {name}"))),
                 should_stop=lambda: self.cancel_flag,
                 log=lambda m: self.bus.put(("log", m)),
             )
 
+        self._translate_scope = games
         self.run_task("translate", work)
 
     def on_categorize(self) -> None:
@@ -1164,7 +1316,11 @@ class SteamZhApp:
         if not bool(self.settings.get("use_network", True)):
             messagebox.showinfo("提示", "设置中未启用联网。", parent=self.root)
             return
-        missing = [g.appid for g in self.ctx.games if not getattr(g, "description", "")]
+        missing = [
+            g.appid
+            for g in self.ctx.games
+            if not getattr(g, "description", "") and not self.ctx.state.is_skipped(g.appid)
+        ]
         if not missing:
             messagebox.showinfo("提示", "当前显示的游戏都已有简介缓存。", parent=self.root)
             return
@@ -1178,14 +1334,19 @@ class SteamZhApp:
         proxy = str(self.settings.get("proxy") or "").strip() or None
 
         def work():
-            cache = descriptions.fetch_many(missing, proxy=proxy)
+            cache = descriptions.fetch_many(
+                missing,
+                proxy=proxy,
+                should_stop=lambda: self.cancel_flag,
+                progress=lambda i, n: self.bus.put(("progress", (i, n, f"简介 {i}/{n}"))),
+            )
             for g in self.ctx.games:
                 text = cache.get(str(g.appid))
                 if text:
                     g.description = text
                     self.ctx.state.get_app(g.appid)["description"] = text
             self.ctx.state.save()
-            return len(cache)
+            return sum(bool(cache.get(str(aid))) for aid in missing)
 
         self.run_task("fetch_desc", work)
 
@@ -1199,54 +1360,40 @@ class SteamZhApp:
             messagebox.showinfo("提示", "先在表格中勾选/选中要应用的游戏。", parent=self.root)
             return
         if mode == "categories":
-            targets = [g for g in self.ctx.games
-                       if (appids is None or g.appid in appids)
-                       and category_state.get_categories(self.ctx.state.get_app(g.appid))]
+            targets = [
+                g
+                for g in self.ctx.games
+                if (appids is None or g.appid in appids)
+                and not self.ctx.state.is_skipped(g.appid)
+                and category_state.get_categories(self.ctx.state.get_app(g.appid))
+            ]
             empty = "没有可应用的分类。"
         else:
-            targets = [g for g in self.ctx.games
-                       if (appids is None or g.appid in appids)
-                       and str(self.ctx.state.get_app(g.appid).get("zh_name") or "").strip()]
+            targets, _ = apply._plan_names(self.ctx.state, self.ctx.games, appids)
             empty = "没有可应用的中文名。"
         if not targets:
             messagebox.showinfo("提示", empty, parent=self.root)
             return
-        if mode in ("names", "both"):
-            missing_orig = [
-                g for g in targets
-                if not bool(self.ctx.state.get_app(g.appid).get("orig_verified"))
-            ]
-            if missing_orig:
-                choice = messagebox.askyesnocancel(
-                    "原名未补全",
-                    f"有 {len(missing_orig)} 个游戏尚未补全原名。\n"
-                    "如果现在应用名称，后悔药将无法恢复这些名称。\n\n"
-                    "是否先补全原名？\n"
-                    "选择“是”会先补全，然后请你重新点击应用；"
-                    "选择“否”仍然应用；选择“取消”返回。",
-                    parent=self.root,
-                )
-                if choice is None:
-                    return
-                if choice:
-                    self._start_originals_fetch(force=True)
-                    return
+        restart = bool(self.settings.get("restart_steam", True))
+        finish = "写入后自动重启 Steam" if restart else "写入后保持 Steam 关闭"
         what = {"names": "中文名", "categories": "分类收藏集", "both": "名称和分类"}[mode]
         if not messagebox.askyesno(
             "应用更改",
-            f"将写入 {len(targets)} 个游戏的{what}。\n"
-            "Steam 正在运行时会先关闭，写入后自动重启。\n是否继续？",
+            f"将写入 {len(targets)} 个游戏的{what}。\nSteam 正在运行时会先关闭，{finish}。\n是否继续？",
             parent=self.root,
         ):
             return
-        restart = bool(self.settings.get("restart_steam", True))
         lock = bool(self.settings.get("lock_appinfo", False)) and mode in ("names", "both")
         self._last_apply_mode = mode
 
         def work():
-            kwargs = dict(selected=appids, restart=restart, lock_appinfo=lock,
-                          progress=lambda m: self.bus.put(("progress", (0, 0, m))),
-                          log=lambda m: self.bus.put(("log", m)))
+            kwargs = dict(
+                selected=appids,
+                restart=restart,
+                lock_appinfo=lock,
+                progress=lambda m: self.bus.put(("progress", (0, 0, m))),
+                log=lambda m: self.bus.put(("log", m)),
+            )
             if mode == "names":
                 res = service.do_apply_names(self.ctx, **kwargs)
             elif mode == "categories":
@@ -1255,9 +1402,10 @@ class SteamZhApp:
             else:
                 res = service.do_apply(self.ctx, **kwargs)
             ver = None
-            if restart:
-                ver = service.do_verify(self.ctx, wait=30,
-                                        log=lambda m: self.bus.put(("log", m)), mode=mode)
+            if res.steam_restarted and mode != "categories":
+                ver = service.do_verify(
+                    self.ctx, wait=0, log=lambda m: self.bus.put(("log", m)), mode=mode
+                )
             return res, ver
 
         self.run_task("apply", work)
@@ -1265,51 +1413,33 @@ class SteamZhApp:
     def on_undo_all(self, mode: str = "both") -> None:
         if not self.ctx:
             return
-        if not self.ctx.undo_prepared:
-            if self.busy:
-                return
-            self._undo_after_prepare = True
-            self._pending_undo_mode = mode
-            proxy = str(self.settings.get("proxy") or "").strip() or None
-            self._append_log("正在从 Steam 中文商店准备全部原名 ...")
-
-            def prepare_work():
-                return service.prepare_undo(
-                    self.ctx, proxy=proxy,
-                    progress=lambda done, total, appid: (
-                        self.bus.put(("log", f"中文商店原名 {done}/{total}"))
-                        if done % 10 == 0 or done == total else None
-                    ),
-                    should_stop=lambda: self.cancel_flag,
-                )
-
-            self.cancel_flag = False
-            self.run_task("prepare_undo", prepare_work)
-            return
-        names = unknown = categories = extra = 0
+        names = unknown = categories = 0
         for rec in self.ctx.state.apps.values():
             if rec.get("skipped"):
                 continue
-            zh = str(rec.get("zh_name") or "").strip()
-            orig = str(rec.get("orig_name") or "").strip()
-            if orig and rec.get("orig_verified") and zh and (zh != orig or rec.get("applied")):
+            if undo.restore_target(rec):
                 names += 1
-                if rec.get("cache_entry"):
-                    extra += 1
-            elif not orig or rec.get("orig_unknown"):
+            elif undo.missing_snapshot(rec):
                 unknown += 1
             if category_state.get_categories(rec):
                 categories += 1
-        collections_count = service.collection_cleanup_count(self.ctx)
-        if names == 0 and categories == 0 and collections_count == 0:
-            messagebox.showinfo("无需复原", "当前没有可复原的名称或分类。", parent=self.root)
+        collections_count = service.collection_cleanup_count(self.ctx) if mode != "names" else 0
+        if (mode == "names" or not (categories or collections_count)) and (
+            mode == "categories" or not names
+        ):
+            if mode != "categories" and unknown:
+                messagebox.showwarning(
+                    "缺少改名前快照",
+                    f"{unknown} 款游戏没有改名前的本地快照，未修改 Steam。\n如有改名前的完整备份，可在“工具 → 还原自动备份”中核对。完整还原也会覆盖收藏集等数据。",
+                    parent=self.root,
+                )
+            else:
+                messagebox.showinfo("无需复原", "当前没有可复原的名称或分类。", parent=self.root)
             return
         scope = {"names": "只复原游戏名称", "categories": "只复原游戏分类", "both": "全部复原"}[mode]
         lines = ["⚠ 危险操作", "", f"操作范围：{scope}", ""]
         if mode in ("names", "both"):
-            lines.append(f"将恢复名称：{names}")
-            if extra:
-                lines.append(f"  其中 {extra} 个来自 Steam 缓存额外条目")
+            lines.append(f"将从本地快照恢复 {names} 款游戏首次改名前的名称和语言映射，无需联网。")
         if mode in ("categories", "both"):
             lines.append(f"将清空分类：{categories}")
             lines.append(f"将删除分类收藏集：{collections_count}")
@@ -1318,9 +1448,11 @@ class SteamZhApp:
             lines.append("  收藏夹、已隐藏和智能过滤收藏集保留。")
             lines.append("  若只需要删去部分收藏集，请直接在 Steam 中进行操作。")
         if unknown and mode != "categories":
-            lines.append(f"原名未知、将跳过：{unknown}")
+            lines.append(f"缺少改名前快照、将跳过：{unknown}")
         lines += ["", "操作前会自动完整备份。", "此操作会修改 Steam 本地数据。", "", "确定继续？"]
-        if not messagebox.askyesno("危险操作", "\n".join(lines), parent=self.root, icon="warning", default="no"):
+        if not messagebox.askyesno(
+            "危险操作", "\n".join(lines), parent=self.root, icon="warning", default="no"
+        ):
             return
         confirm = simpledialog.askstring("危险操作确认", "请输入“复原”以确认：", parent=self.root)
         if confirm != "复原":
@@ -1330,7 +1462,9 @@ class SteamZhApp:
 
         def work():
             return service.do_undo_all(
-                self.ctx, restart=restart, mode=mode,
+                self.ctx,
+                restart=restart,
+                mode=mode,
                 progress=lambda m: self.bus.put(("progress", (0, 0, m))),
                 log=lambda m: self.bus.put(("log", m)),
             )
@@ -1342,7 +1476,7 @@ class SteamZhApp:
             return
         if not messagebox.askyesno(
             "一键修复",
-            "将关闭 Steam（如正在运行），重新写入中文名，然后启动 Steam。\n是否继续？",
+            "仅回写已应用且被覆盖的名称。需要写入时会关闭 Steam，并按设置决定是否重启。\n是否继续？",
             parent=self.root,
         ):
             return
@@ -1350,17 +1484,17 @@ class SteamZhApp:
         lock = bool(self.settings.get("lock_appinfo", False))
 
         def work():
-            res = service.do_autofix(self.ctx, restart=restart, lock_appinfo=lock,
-                                     log=lambda m: self.bus.put(("log", m)))
-            ver = service.do_verify(self.ctx, wait=30, log=lambda m: self.bus.put(("log", m))) if restart else None
-            return res, ver
+            res = service.do_autofix(
+                self.ctx, restart=restart, lock_appinfo=lock, log=lambda m: self.bus.put(("log", m))
+            )
+            return res, None
 
         self.run_task("autofix", work)
 
     def on_restore(self) -> None:
         if not self.ctx:
             return
-        backups = service.latest_backups(10)
+        backups = service.latest_backups(10, self.ctx.env.account)
         if not backups:
             messagebox.showinfo("提示", "还没有备份。", parent=self.root)
             return
@@ -1375,10 +1509,16 @@ class SteamZhApp:
         for b in backups:
             lb.insert("end", b.name)
         lb.selection_set(0)
-        restart_var = tk.BooleanVar(value=True)
+        restart_var = tk.BooleanVar(value=bool(self.settings.get("restart_steam", True)))
         tk.Checkbutton(
-            win, text="还原后重新启动 Steam", variable=restart_var, bg=BG, fg=FG,
-            selectcolor=PANEL2, activebackground=BG, activeforeground=FG,
+            win,
+            text="还原后重新启动 Steam",
+            variable=restart_var,
+            bg=BG,
+            fg=FG,
+            selectcolor=PANEL2,
+            activebackground=BG,
+            activeforeground=FG,
         ).pack(anchor="w", padx=12)
 
         def do_restore():
@@ -1390,14 +1530,13 @@ class SteamZhApp:
             win.destroy()
             if not messagebox.askyesno(
                 "确认还原",
-                f"将从备份 {b.name} 还原 appinfo 和收藏集。\n是否继续？",
+                f"将从备份 {b.name} 还原游戏缓存、安装清单、收藏集和备份中的译名状态。\n是否继续？",
                 parent=self.root,
             ):
                 return
 
             def work():
-                service.do_restore(self.ctx, b, restart=restart,
-                                   log=lambda m: self.bus.put(("log", m)))
+                service.do_restore(self.ctx, b, restart=restart, log=lambda m: self.bus.put(("log", m)))
                 return str(b)
 
             self.run_task("restore", work)
@@ -1408,8 +1547,11 @@ class SteamZhApp:
         if not self.ctx:
             return
         path = filedialog.asksaveasfilename(
-            parent=self.root, title="导出清单", defaultextension=".csv",
-            initialfile="steam_zh_report.csv", filetypes=[("CSV", "*.csv")],
+            parent=self.root,
+            title="导出清单",
+            defaultextension=".csv",
+            initialfile="steam_zh_report.csv",
+            filetypes=[("CSV", "*.csv")],
         )
         if not path:
             return
@@ -1420,9 +1562,21 @@ class SteamZhApp:
     def _collection_selected(self) -> set[int]:
         return self.table.active_ids() if hasattr(self, "table") else set()
 
-    def _run_collection_action(self, label: str, fn) -> None:
-        if not self.ctx:
+    def _run_collection_action(self, label: str, fn, *, detail: str, target: str | None = None) -> None:
+        if not self.ctx or self.busy:
             return
+        finish = (
+            "完成后启动 Steam" if self.settings.get("restart_steam", True) else "完成后保持 Steam 关闭"
+        )
+        if not messagebox.askyesno(
+            label,
+            f"{detail}\n\n将备份并写入 Steam 收藏集。若 Steam 正在运行，会先关闭。\n{finish}。是否继续？",
+            parent=self.root,
+            icon="warning",
+            default="no",
+        ):
+            return
+        self._collection_target = target
         self._append_log(f"{label} ...")
         self.run_task("collection_action", fn)
 
@@ -1437,9 +1591,14 @@ class SteamZhApp:
         self._run_collection_action(
             "新建收藏集",
             lambda: collection_actions.create_collection(
-                self.ctx, name.strip(), ids, restart=restart,
+                self.ctx,
+                name.strip(),
+                ids,
+                restart=restart,
                 log=lambda m: self.bus.put(("log", m)),
             ),
+            detail=f"新建“{name.strip()}”，加入 {len(ids)} 款游戏。",
+            target=name.strip(),
         )
 
     def on_rename_collection(self) -> None:
@@ -1456,37 +1615,38 @@ class SteamZhApp:
         self._run_collection_action(
             "重命名收藏集",
             lambda: collection_actions.rename_collection(
-                self.ctx, old, new_name.strip(), restart=restart,
+                self.ctx,
+                old,
+                new_name.strip(),
+                restart=restart,
                 log=lambda m: self.bus.put(("log", m)),
             ),
+            detail=f"将“{old}”改名为“{new_name.strip()}”。",
+            target=new_name.strip(),
         )
-        self._collection_name = new_name.strip()
 
     def on_delete_collection(self) -> None:
         if not self.ctx or not self._collection_name:
             messagebox.showinfo("未选择收藏集", "请先在左侧选择一个收藏集。", parent=self.root)
             return
         name = self._collection_name
-        if not messagebox.askyesno(
-            "删除收藏集",
-            f"确定删除收藏集“{name}”？\n只会删除收藏集，不会删除游戏；操作前会自动备份。",
-            parent=self.root, icon="warning", default="no",
-        ):
-            return
         restart = bool(self.settings.get("restart_steam", True))
         self._run_collection_action(
             "删除收藏集",
             lambda: collection_actions.delete_collection(
-                self.ctx, name, restart=restart,
+                self.ctx,
+                name,
+                restart=restart,
                 log=lambda m: self.bus.put(("log", m)),
             ),
+            detail=f"删除收藏集“{name}”，保留其中的游戏。",
+            target="",
         )
-        self._collection_name = ""
 
-    def on_add_to_collection(self) -> None:
+    def on_add_to_collection(self, appids: set[int] | None = None) -> None:
         if not self.ctx:
             return
-        ids = sorted(self._collection_selected())
+        ids = sorted(self._collection_selected() if appids is None else appids)
         if not ids:
             messagebox.showinfo("未选择游戏", "请先在表格中选择游戏。", parent=self.root)
             return
@@ -1506,17 +1666,26 @@ class SteamZhApp:
             self._run_collection_action(
                 "添加到收藏集",
                 lambda: collection_actions.add_games(
-                    self.ctx, target, ids, restart=restart,
+                    self.ctx,
+                    target,
+                    ids,
+                    restart=restart,
                     log=lambda m: self.bus.put(("log", m)),
                 ),
+                detail=f"将 {len(ids)} 款游戏加入“{target}”。",
             )
         else:
             self._run_collection_action(
                 "新建收藏集并加入",
                 lambda: collection_actions.create_collection(
-                    self.ctx, target, ids, restart=restart,
+                    self.ctx,
+                    target,
+                    ids,
+                    restart=restart,
                     log=lambda m: self.bus.put(("log", m)),
                 ),
+                detail=f"未找到同名收藏集。将新建“{target}”并加入 {len(ids)} 款游戏。",
+                target=target,
             )
 
     def on_remove_from_collection(self) -> None:
@@ -1532,9 +1701,13 @@ class SteamZhApp:
         self._run_collection_action(
             "从收藏集移除",
             lambda: collection_actions.remove_games(
-                self.ctx, name, ids, restart=restart,
+                self.ctx,
+                name,
+                ids,
+                restart=restart,
                 log=lambda m: self.bus.put(("log", m)),
             ),
+            detail=f"从“{name}”移除 {len(ids)} 款游戏。",
         )
 
     def on_restore_backup(self) -> None:
@@ -1548,19 +1721,16 @@ class SteamZhApp:
         if not chosen:
             return
         backup_dir = Path(chosen).parent
-        if not messagebox.askyesno(
-            "还原收藏集备份",
-            f"将从以下备份还原：\n{backup_dir}\n\n当前状态会先备份。确定继续？",
-            parent=self.root, icon="warning", default="no",
-        ):
-            return
         restart = bool(self.settings.get("restart_steam", True))
         self._run_collection_action(
             "还原收藏集备份",
             lambda: collection_actions.restore_backup(
-                self.ctx, backup_dir, restart=restart,
+                self.ctx,
+                backup_dir,
+                restart=restart,
                 log=lambda m: self.bus.put(("log", m)),
             ),
+            detail=f"将从以下备份还原收藏集：\n{backup_dir}",
         )
 
     def on_export_plan(self) -> None:
@@ -1575,8 +1745,10 @@ class SteamZhApp:
             messagebox.showinfo("没有收藏集", "当前 Steam 中没有可导出的静态收藏集。", parent=self.root)
             return
         path = filedialog.asksaveasfilename(
-            title="导出分类方案", defaultextension=".zip",
-            filetypes=[("Steam 统译分类方案", "*.zip")], parent=self.root,
+            title="导出分类方案",
+            defaultextension=".zip",
+            filetypes=[("Steam 统译分类方案", "*.zip")],
+            parent=self.root,
             initialfile="Steam分类方案.zip",
         )
         if not path:
@@ -1584,20 +1756,31 @@ class SteamZhApp:
         try:
             collection_plan.export_plan(plan, Path(path))
             self._append_log(f"分类方案已导出：{path}")
-            messagebox.showinfo("导出完成", f"已导出 {len(plan.collections)} 个收藏集：\n{path}", parent=self.root)
+            messagebox.showinfo(
+                "导出完成", f"已导出 {len(plan.collections)} 个收藏集：\n{path}", parent=self.root
+            )
         except Exception as exc:
             messagebox.showerror("导出失败", str(exc), parent=self.root)
+
+    def on_presets(self) -> None:
+        if not self.busy and self.ctx:
+            PresetDialog(self)
 
     def on_import_plan(self) -> None:
         if not self.ctx:
             return
         path = filedialog.askopenfilename(
-            title="导入分类方案", filetypes=[("Steam 统译分类方案", "*.zip")], parent=self.root,
+            title="导入分类方案",
+            filetypes=[("Steam 统译分类方案", "*.zip")],
+            parent=self.root,
         )
         if not path:
             return
         try:
             plan = collection_plan.read_plan(Path(path))
+            if plan.preset is not None:
+                PresetDialog(self, template=plan.preset)
+                return
             preview = collection_plan.match_plan(self.ctx, plan)
         except Exception as exc:
             messagebox.showerror("无法导入", str(exc), parent=self.root)
@@ -1610,12 +1793,16 @@ class SteamZhApp:
     def _apply_plan_preview(self, preview, restart: bool) -> None:
         if not self.ctx:
             return
+
         def work():
             return collection_plan.apply_preview(
-                self.ctx, preview, restart=restart,
+                self.ctx,
+                preview,
+                restart=restart,
                 log=lambda m: self.bus.put(("log", m)),
                 progress=lambda m: self.bus.put(("progress", (0, 0, m))),
             )
+
         self.run_task("plan_apply", work)
 
     def on_settings(self) -> None:
@@ -1623,6 +1810,7 @@ class SteamZhApp:
 
     def on_cancel(self) -> None:
         self.cancel_flag = True
+        self.cancel_btn.configure(state="disabled")
         self._append_log("已请求取消（当前网络请求完成后停止）")
 
     def update_status(self) -> None:
@@ -1652,14 +1840,14 @@ class SteamZhApp:
         )
         if drift_text:
             header += drift_text
-        self.header_status.set(header)
-
+        self.header_status.set(header + "   ·   " + cache + lock_text)
 
     def reload(self) -> None:
         if self.busy:
             return
         self._append_log("正在扫描 Steam 本地缓存 ...")
         self.cancel_flag = False
+
         def work():
             ctx = service.load_context(self.settings)
             try:
@@ -1668,6 +1856,7 @@ class SteamZhApp:
                 report = None
                 self.bus.put(("log", f"名称检查失败：{exc}"))
             return ctx, report
+
         self.run_task("load", work)
 
     def _on_drift_scan(self, report) -> None:
@@ -1681,9 +1870,7 @@ class SteamZhApp:
         if not report.count:
             return
         if bool(self.settings.get("auto_repair_names", True)):
-            self._append_log(
-                f"检测到 {report.count} 个名称被 Steam 覆盖，正在自动回写 ..."
-            )
+            self._append_log(f"检测到 {report.count} 个名称被 Steam 覆盖，正在自动回写 ...")
 
             def work():
                 return service.do_repair_drift(
@@ -1697,9 +1884,7 @@ class SteamZhApp:
 
             self.run_task("guard_repair", work)
         else:
-            self._append_log(
-                "可在“工具 → 检查名称覆盖”中回写，或在设置中开启“启动后自动回写”。"
-            )
+            self._append_log("可在“工具 → 检查名称覆盖”中回写，或在设置中开启“启动后自动回写”。")
 
     def _refresh_drift(self) -> None:
         """Re-scan the cache after a write-back so the status line is accurate."""
@@ -1711,10 +1896,10 @@ class SteamZhApp:
             self._append_log(f"名称检查失败：{exc}")
             self.update_status()
             return
-        if self.drift_report.count:
-            self._append_log(
-                f"仍有 {self.drift_report.count} 个名称待回写（Steam 可能正在写缓存）"
-            )
+        if not self.drift_report.present:
+            self._append_log(self.drift_report.summary())
+        elif self.drift_report.count or self.drift_report.missing:
+            self._append_log(self.drift_report.summary())
         else:
             self._append_log("名称检查：全部正常")
         self.update_status()
@@ -1749,16 +1934,23 @@ class SteamZhApp:
     def _maybe_auto_translate_new(self) -> None:
         if not self.ctx or not bool(self.settings.get("auto_translate_new", False)):
             return
-        missing = [g for g in self.ctx.games
-                   if not str(self.ctx.state.get_app(g.appid).get("zh_name") or "").strip()
-                   and not self.ctx.state.get_app(g.appid).get("skipped")]
+        missing = [
+            g
+            for g in self.ctx.games
+            if not str(self.ctx.state.get_app(g.appid).get("zh_name") or "").strip()
+            and not self.ctx.state.get_app(g.appid).get("skipped")
+        ]
         if not missing:
             return
-        self._append_log(f"发现 {len(missing)} 个新增/待翻译游戏，开始自动联网翻译 ...")
+        self._append_log(f"发现 {len(missing)} 个新增/待翻译游戏，开始按设置自动翻译 ...")
         proxy = str(self.settings.get("proxy") or "").strip() or None
+
         def work():
             service.auto_translate(
-                self.ctx, use_network=True, proxy=proxy,
+                self.ctx,
+                games=missing,
+                use_network=bool(self.settings.get("use_network", True)),
+                proxy=proxy,
                 priority_order=self.settings.get("source_priority"),
                 progress=lambda i, n, name: self.bus.put(("progress", (i, n, f"翻译 {i}/{n}: {name}"))),
                 should_stop=lambda: self.cancel_flag,
@@ -1766,10 +1958,14 @@ class SteamZhApp:
             )
             service.auto_categorize(self.ctx)
             return True
+
         self.run_task("auto_new_translate", work)
 
     def _start_originals_fetch(self, force: bool = False) -> None:
-        if not self.ctx or self._originals_running:
+        if not self.ctx or self.busy or self._originals_running:
+            return
+        if not self.settings.get("use_network", True):
+            messagebox.showinfo("补全原名", "联网已关闭，仅可使用已核实的原名。", parent=self.root)
             return
         if self._originals_attempted and not force:
             return
@@ -1777,12 +1973,17 @@ class SteamZhApp:
         self._originals_attempted = True
         proxy = str(self.settings.get("proxy") or "").strip() or None
         self._append_log("正在从 Steam 中文商店准备全部原名 ...")
+
         def work():
             return service.fetch_missing_originals(
-                self.ctx, proxy=proxy, force=force,
+                self.ctx,
+                proxy=proxy,
+                force=force,
                 progress=lambda i, n, appid: self.bus.put(("progress", (i, n, f"原名 {i}/{n}"))),
                 should_stop=lambda: self.cancel_flag,
             )
+
+        self.refresh_table()
         self.run_task("originals", work)
 
     def on_batch(self, mode: str = "append") -> None:
@@ -1806,7 +2007,8 @@ class SteamZhApp:
         service.auto_categorize(self.ctx)
         for appid in ids:
             self.ctx.state.get_app(appid)["locked"] = True
-        self.refresh_table(); self.refresh_inspector()
+        self.refresh_table()
+        self.refresh_inspector()
         self.log(f"已重新自动分类 {len(ids)} 个游戏")
 
     def on_clear_selected(self) -> None:
@@ -1818,9 +2020,12 @@ class SteamZhApp:
         if not messagebox.askyesno("清除分类", f"清除 {len(ids)} 个游戏的分类？", parent=self.root):
             return
         for appid in ids:
-            category_state.set_categories(self.ctx.state.get_app(appid), [], source="manual", locked=True)
+            category_state.set_categories(
+                self.ctx.state.get_app(appid), [], source="manual", locked=True
+            )
         self.ctx.state.save()
-        self.refresh_table(); self.refresh_inspector()
+        self.refresh_table()
+        self.refresh_inspector()
         self.log(f"已清除 {len(ids)} 个游戏的分类")
 
     def on_undo_batch(self) -> None:
@@ -1828,8 +2033,8 @@ class SteamZhApp:
             return
         service.batch_undo(self.ctx, self.last_batch_snapshot)
         self.last_batch_snapshot = None
-        self.ctx.state.save()
-        self.refresh_table(); self.refresh_sidebar()
+        self.refresh_table()
+        self.refresh_sidebar()
         self._update_undo_button()
         self.log("已撤销上次批量分类")
 
@@ -1837,15 +2042,20 @@ class SteamZhApp:
         if not self.ctx:
             return
         path = filedialog.asksaveasfilename(
-            title="导出完整备份", defaultextension=".zip",
-            filetypes=[("ZIP 备份", "*.zip")], parent=self.root,
+            title="导出完整备份",
+            defaultextension=".zip",
+            filetypes=[("ZIP 备份", "*.zip")],
+            parent=self.root,
             initialfile="steam-unify-backup.zip",
         )
         if not path:
             return
+
         def work():
-            return backup_bundle.export_backup(self.ctx.env, self.ctx.state, Path(path),
-                                               log=lambda m: self.bus.put(("log", m)))
+            return backup_bundle.export_backup(
+                self.ctx.env, self.ctx.state, Path(path), log=lambda m: self.bus.put(("log", m))
+            )
+
         self.run_task("export_backup", work)
 
     def on_import_backup(self) -> None:
@@ -1863,433 +2073,329 @@ class SteamZhApp:
         ):
             return
         restart = bool(self.settings.get("restart_steam", True))
+
         def work():
-            return backup_bundle.import_backup(self.ctx.env, self.ctx.state, Path(path),
-                                               restart=restart,
-                                               log=lambda m: self.bus.put(("log", m)))
+            return backup_bundle.import_backup(
+                self.ctx.env,
+                self.ctx.state,
+                Path(path),
+                restart=restart,
+                log=lambda m: self.bus.put(("log", m)),
+            )
+
         self.run_task("import_backup", work)
 
     def _build_ui(self) -> None:
-        self.status_var = tk.StringVar(value="正在加载 ...")
-        self.count_var = tk.StringVar(value="")
-        self.sel_var = tk.StringVar(value="")
-        self._build_menubar()
-
-        header = tk.Frame(self.root, bg=PANEL, height=50)
-        header.pack(fill="x", side="top")
-        header.pack_propagate(False)
-        tk.Label(header, text=f"Steam 统译 v{APP_VERSION}", bg=PANEL, fg="#ffffff",
-                 font=("Microsoft YaHei UI", 16, "bold")).pack(side="left", padx=16)
-        tk.Label(header, text="翻译名称 / 分类整理 / 缓存级复原", bg=PANEL, fg=MUTED,
-                 font=("Microsoft YaHei UI", 9)).pack(side="left", padx=4)
-        self.header_status = tk.StringVar(value="正在加载 ...")
-        tk.Label(header, textvariable=self.header_status, bg=PANEL, fg=ACCENT,
-                 font=("Microsoft YaHei UI", 9)).pack(side="right", padx=16)
-
-        status_bar = tk.Frame(self.root, bg=PANEL, height=26)
-        status_bar.pack(fill="x", side="bottom")
-        status_bar.pack_propagate(False)
-        tk.Label(status_bar, textvariable=self.status_var, bg=PANEL, fg=MUTED,
-                 anchor="w", font=("Microsoft YaHei UI", 8)).pack(side="left", padx=8)
-        tk.Label(status_bar, textvariable=self.sel_var, bg=PANEL, fg=ACCENT,
-                 font=("Microsoft YaHei UI", 8)).pack(side="right", padx=5)
-        tk.Label(status_bar, textvariable=self.count_var, bg=PANEL, fg=MUTED,
-                 font=("Microsoft YaHei UI", 8)).pack(side="right", padx=5)
-        self.cancel_btn = ttk.Button(status_bar, text="取消", style="Small.TButton",
-                                     command=self.on_cancel, state="disabled")
-        self.cancel_btn.pack(side="right", padx=4)
-        self.log_toggle_btn = ttk.Button(status_bar, text="日志", style="Small.TButton",
-                                         command=self._toggle_log)
-        self.log_toggle_btn.pack(side="right", padx=4)
-        self.progress = ttk.Progressbar(status_bar, mode="determinate", maximum=100, length=130)
-        self.progress.pack(side="right", padx=4)
-
-        body = tk.Frame(self.root, bg=BG)
-        body.pack(fill="both", expand=True, padx=12, pady=(8, 6))
-        self._inspector_animator = Animator(self.root)
+        self.status_var = tk.StringVar(value="正在加载…")
+        self.header_status = tk.StringVar(value="正在读取游戏库…")
+        self.count_var = tk.StringVar()
+        self.sel_var = tk.StringVar()
         self._log_animator = Animator(self.root)
-        self._wipe_animator = Animator(self.root)
-        self._slide_animator = Animator(self.root)
-        self._slide_overlay = None
-        self._slide_ticket = 0
-        sidebar_surface = RoundedSurface(body, width=208, radius=14, padding=10)
-        sidebar_surface.pack(side="left", fill="y", padx=(0, 8))
-        sidebar_surface.pack_propagate(False)
-        sidebar = sidebar_surface.inner
-        tk.Label(sidebar, text="导航", bg=PANEL, fg=MUTED,
-                 font=("Microsoft YaHei UI", 9, "bold"), anchor="w").pack(fill="x", padx=14, pady=(8, 4))
-        sb_wrap = tk.Frame(sidebar, bg=PANEL)
-        sb_wrap.pack(fill="both", expand=True, padx=(4, 0), pady=(0, 6))
-        self.sidebar = SidebarList(sb_wrap, command=self._on_sidebar)
-        self.sidebar.pack(fill="both", expand=True)
+        self._log_height = 0
+        self._inspector_candidates = []
+        self._brand = ui_art.brand()
+        nav = tk.Frame(self.root, bg=T.NAV, width=206)
+        nav.pack(side="left", fill="y")
+        nav.pack_propagate(False)
+        brand = tk.Frame(nav, bg=T.NAV)
+        brand.pack(fill="x", padx=19, pady=(21, 22))
+        if self._brand:
+            self.root.iconphoto(True, self._brand)
+            tk.Label(brand, image=self._brand, bg=T.NAV).pack(side="left", padx=(0, 9))
+        tk.Label(brand, text="Steam 统译", bg=T.NAV, fg=FG, font=(T.FONT, -19, "bold")).pack(anchor="w")
+        tk.Label(
+            brand,
+            text=f"STEAM UNIFY   {APP_VERSION}",
+            bg=T.NAV,
+            fg=MUTED,
+            font=("Segoe UI", -10, "bold"),
+        ).pack(anchor="w")
+        self.nav_buttons = {}
+        for key, label in WORKSPACES:
+            button = Action(
+                nav, label, lambda k=key: self._set_workspace(k), icon=key, nav=True, height=43
+            )
+            button.pack(fill="x", padx=12, pady=2)
+            self.nav_buttons[key] = button
+        tk.Frame(nav, bg=T.BORDER, height=1).pack(fill="x", padx=20, pady=(16, 6))
+        bottom = tk.Frame(nav, bg=T.NAV)
+        bottom.pack(side="bottom", fill="x", padx=12, pady=(6, 12))
+        tk.Frame(bottom, bg=T.BORDER, height=1).pack(fill="x", padx=8, pady=(0, 6))
+        self.log_toggle_btn = Action(bottom, "操作日志", self._toggle_log, icon="log", nav=True)
+        self.log_toggle_btn.pack(fill="x")
+        self.settings_btn = Action(bottom, "设置", self.on_settings, icon="settings", nav=True)
+        self.settings_btn.pack(fill="x")
+        self.sidebar = SidebarList(nav, self._on_sidebar)
+        self.sidebar.pack(fill="both", expand=True, padx=12)
+        tk.Frame(self.root, bg=T.BORDER, width=1).pack(side="left", fill="y")
 
-        self.inspector = RoundedSurface(body, width=320, radius=14, padding=10)
-        self.inspector.pack(side="right", fill="y", padx=(8, 0))
-        self.inspector.pack_propagate(False)
-        self._build_inspector(self.inspector.inner)
-
-        main_surface = RoundedSurface(body, radius=14, padding=10)
-        main_surface.pack(side="left", fill="both", expand=True)
-        main_surface.pack_propagate(False)
-        main = main_surface.inner
+        main = tk.Frame(self.root, bg=BG)
+        main.pack(fill="both", expand=True, padx=22)
         self.main_frame = main
-        self.scene_overlay = tk.Canvas(main, bg="#101821", highlightthickness=0, bd=0)
-        self.scene_overlay.place_forget()
-        main.grid_rowconfigure(3, weight=1)
-        main.grid_columnconfigure(0, weight=1)
-        tabs = tk.Frame(main, bg=BG)
-        tabs.grid(row=0, column=0, sticky="ew", padx=12, pady=(6, 0))
-        self._build_tabs(tabs)
-        actions = tk.Frame(main, bg=BG)
-        actions.grid(row=1, column=0, sticky="ew", padx=12, pady=(6, 4))
-        self._build_action_bar(actions)
-        filters = tk.Frame(main, bg=BG)
-        filters.grid(row=2, column=0, sticky="ew", padx=12, pady=2)
+        top = tk.Frame(main, bg=BG, height=78)
+        top.pack(fill="x")
+        top.pack_propagate(False)
+        self.page_title = tk.StringVar()
+        tk.Label(top, textvariable=self.page_title, font=(T.FONT, -23, "bold"), bg=BG, fg=FG).pack(
+            side="left"
+        )
+        self._build_action_bar(top)
+        self.overview = Summary(main, self.sidebar.choose)
+        self.overview.pack(fill="x", pady=(0, 16))
+
+        footer = tk.Frame(main, bg=BG, height=40)
+        footer.pack(side="bottom", fill="x")
+        footer.pack_propagate(False)
+        self.cancel_btn = Action(footer, "取消", self.on_cancel, height=30)
+        self.progress = TaskProgress(footer)
+        for var, color in ((self.sel_var, ACCENT), (self.count_var, MUTED)):
+            tk.Label(footer, textvariable=var, bg=BG, fg=color, font=(T.FONT, -12)).pack(
+                side="right", padx=6
+            )
+        self.status_label = tk.Label(
+            footer, textvariable=self.header_status, bg=BG, fg=MUTED, anchor="w", font=(T.FONT, -12)
+        )
+        self.status_label.pack(side="left", fill="x", expand=True)
+        body = tk.Frame(main, bg=BG)
+        body.pack(fill="both", expand=True)
+        body.columnconfigure(0, weight=1)
+        body.rowconfigure(0, weight=1)
+        self.library_card = card = RoundedSurface(body, radius=14, padding=7)
+        card.grid(row=0, column=0, sticky="nsew")
+        self.inspector = RoundedSurface(body, radius=14, padding=7, width=304)
+        self.inspector.grid(row=0, column=1, sticky="ns", padx=(16, 0))
+        self.inspector.pack_propagate(False)
+        self.details = GameDetails(self.inspector.inner, self)
+        self.details.pack(fill="both", expand=True)
+        filters = tk.Frame(card.inner, bg=PANEL, height=57)
+        filters.pack(fill="x", padx=9)
+        filters.pack_propagate(False)
         self._build_filters(filters)
-        table_frame = tk.Frame(main, bg=BG)
-        table_frame.grid(row=3, column=0, sticky="nsew", padx=12, pady=4)
         self.table = ui_widgets.TagTable(
-            table_frame,
+            card.inner,
             on_selection=self._on_table_selection,
-            on_check=lambda _ids: self._update_selection_label(),
             on_double=self.on_table_double,
             on_context=self.on_table_context,
             on_sort=self.on_sort,
         )
         self.table.pack(fill="both", expand=True)
-
-        self.log_frame = tk.Frame(main, bg="#0e141b", highlightthickness=1,
-                                  highlightbackground="#2a3b4d")
+        self.root.bind("<Control-f>", self._focus_search)
+        self.root.bind("<F5>", lambda e: self.reload())
+        self.root.bind("<F2>", lambda e: self._edit_selected_name())
+        self.root.bind("<Configure>", self._resize, add="+")
+        self.log_frame = tk.Frame(
+            main, bg="#0e141b", highlightthickness=1, highlightbackground="#2a3b4d"
+        )
         log_head = tk.Frame(self.log_frame, bg=PANEL)
         log_head.pack(fill="x")
         self.log_last_var = tk.StringVar(value="日志")
-        tk.Label(log_head, textvariable=self.log_last_var, bg=PANEL, fg=MUTED,
-                 anchor="w", font=("Microsoft YaHei UI", 9)).pack(side="left", padx=8, pady=3, fill="x", expand=True)
-        ttk.Button(log_head, text="收起", style="Small.TButton",
-                   command=self._toggle_log).pack(side="right", padx=4, pady=2)
+        tk.Label(
+            log_head,
+            textvariable=self.log_last_var,
+            bg=PANEL,
+            fg=MUTED,
+            anchor="w",
+            font=("Microsoft YaHei UI", 9),
+        ).pack(side="left", padx=8, pady=3, fill="x", expand=True)
+        ttk.Button(log_head, text="收起", style="Small.TButton", command=self._toggle_log).pack(
+            side="right", padx=4, pady=2
+        )
         self.log_body = tk.Frame(self.log_frame, bg=BG)
         self.log_body.pack(fill="both", expand=True)
-        self.log_text = tk.Text(self.log_body, height=6, bg="#0e141b", fg=MUTED,
-                                insertbackground=FG, relief="flat", wrap="word",
-                                font=("Microsoft YaHei UI", 9))
+        self.log_text = tk.Text(
+            self.log_body,
+            height=6,
+            bg="#0e141b",
+            fg=MUTED,
+            insertbackground=FG,
+            relief="flat",
+            wrap="word",
+            font=("Microsoft YaHei UI", 9),
+        )
         self.log_text.pack(side="left", fill="both", expand=True)
         log_sb = ttk.Scrollbar(self.log_body, orient="vertical", command=self.log_text.yview)
         self.log_text.configure(yscrollcommand=log_sb.set)
         log_sb.pack(side="right", fill="y")
         self._set_workspace(DEFAULT_WORKSPACE, initial=True)
 
-    def _build_menubar(self) -> None:
-        bar = tk.Frame(self.root, bg="#0e141b", height=26)
-        bar.pack(fill="x", side="top")
-        bar.pack_propagate(False)
-        def add(label):
-            mb = tk.Menubutton(bar, text=label, bg="#0e141b", fg=FG,
-                               activebackground="#2a475e", activeforeground="#ffffff",
-                               bd=0, padx=10, pady=2, font=("Microsoft YaHei UI", 9))
-            menu = tk.Menu(mb, tearoff=0, bg=PANEL2, fg=FG,
-                           activebackground="#2a475e", activeforeground="#ffffff")
-            mb.configure(menu=menu); mb.pack(side="left"); return menu
-        m = add("文件")
-        m.add_command(label="扫描库", command=self.reload)
-        m.add_command(label="补全简介", command=self.on_fetch_descriptions)
-        m.add_command(label="导出清单", command=self.on_export)
-        m.add_separator(); m.add_command(label="退出", command=self._on_close)
-        m = add("编辑")
-        m.add_command(label="全选", command=lambda: self.table.select_all_checked())
-        m.add_command(label="取消全选", command=lambda: self.table.clear_checked())
-        m.add_separator()
-        m.add_command(label="编辑名称", command=self._edit_selected_name)
-        m.add_command(label="编辑分类", command=self._edit_selected_category)
-        m = add("视图")
-        for key, label in WORKSPACES:
-            m.add_command(label=label, command=lambda k=key: self._set_workspace(k))
-        m.add_separator()
-        m.add_command(label="显示/隐藏参考源", command=self._toggle_inspector)
-        m.add_command(label="显示/隐藏日志", command=self._toggle_log)
-        m = add("工具")
-        m.add_command(label="导出备份", command=self.on_export_backup)
-        m.add_command(label="导入备份", command=self.on_import_backup)
-        m.add_command(label="补全原名", command=lambda: self._start_originals_fetch(force=True))
-        m.add_command(label="跳过未知原名", command=self._skip_unknown_originals)
-        m.add_separator()
-        m.add_command(label="设置", command=self.on_settings)
-        m = add("帮助")
-        m.add_command(label="使用说明", command=self._show_help)
-        m.add_command(label="关于", command=self._show_about)
+    def _resize(self, event):
+        if event.widget != self.root:
+            return
+        width = max(266, min(356, int(event.width * 0.224)))
+        if int(self.inspector.cget("width")) != width:
+            self.inspector.configure(width=width)
 
-    def _build_tabs(self, parent):
-        self.tabbar = TabBar(parent, WORKSPACES, self._set_workspace)
-        self.tabbar.pack(side="left", fill="x", expand=True)
-        ttk.Button(parent, text="参考源", style="Small.TButton",
-                   command=self._toggle_inspector).pack(side="right", padx=(8, 0))
+    def _focus_search(self, event):
+        self.search_entry.focus_set()
+        self.search_entry.selection_range(0, "end")
+        return "break"
 
     def _build_action_bar(self, parent):
-        self.action_frames = {}; self.buttons = {}
-        def make(space, specs, rows=None):
-            frame = tk.Frame(parent, bg=BG); self.action_frames[space] = frame
-            groups = rows if rows is not None else [specs]
-            for row_specs in groups:
-                row = tk.Frame(frame, bg=BG)
-                row.pack(side="top", fill="x", pady=(0, 4))
-                for key, text, command, style_name in row_specs:
-                    kind = "primary" if "Accent" in style_name or "Primary" in style_name else "secondary"
-                    b = MotionButton(row, text, command, kind=kind)
-                    b.pack(side="left", padx=(0, 6)); self.buttons[key] = b
-        make("names", [
-            ("auto_translate", "自动翻译", self.on_translate, "Primary.TButton"),
-            ("apply_names", "应用全部名称", lambda: self.on_apply(False, "names"), ""),
-            ("apply_sel_names", "应用选中名称", lambda: self.on_apply(True, "names"), ""),
-        ])
-        make("categories", [], rows=[
-            [
-                ("plan_import", "导入方案…", self.on_import_plan, "Primary.TButton"),
-                ("plan_export", "导出方案…", self.on_export_plan, ""),
-                ("restore_backup", "还原备份…", self.on_restore_backup, ""),
+        self.action_frames = {}
+        self.buttons = {}
+
+        def add(host, key, title, cmd, icon, primary=False, menu=False):
+            b = Action(host, title, cmd, icon=icon, primary=primary, menu=menu)
+            b.pack(side="left", padx=(8, 0))
+            self.buttons[key] = b
+
+        group = tk.Frame(parent, bg=BG)
+        group.pack(side="right")
+        add(group, "scan", "扫描库", self.reload, "refresh")
+        add(group, "tools", "工具", self._tools, "tools", menu=True)
+        for key, _ in WORKSPACES:
+            host = tk.Frame(group, bg=BG)
+            self.action_frames[key] = host
+        names = self.action_frames["names"]
+        add(
+            names,
+            "apply_menu",
+            "应用名称",
+            lambda: [
+                ("应用选中名称", None, lambda: self.on_apply(True, "names")),
+                ("应用全部名称", None, lambda: self.on_apply(False, "names")),
+                None,
+                ("只复原游戏名称…", None, lambda: self.on_undo_all("names")),
             ],
-            [
-                ("new_collection", "新建收藏集", self.on_new_collection, ""),
-                ("rename_collection", "重命名", self.on_rename_collection, ""),
-                ("delete_collection", "删除", self.on_delete_collection, ""),
-                ("add_to_collection", "添加到收藏集…", self.on_add_to_collection, ""),
-                ("remove_from_collection", "从收藏集移除", self.on_remove_from_collection, ""),
+            "save",
+            menu=True,
+        )
+        add(names, "auto_translate", "自动翻译", self.on_translate, "names", primary=True)
+        cats = self.action_frames["categories"]
+        add(
+            cats,
+            "plans",
+            "分类方案",
+            lambda: [
+                ("内置分类方案…", None, self.on_presets),
+                ("导入方案…", None, self.on_import_plan),
+                ("导出方案…", None, self.on_export_plan),
+                ("还原收藏集备份…", None, self.on_restore_backup),
             ],
-        ])
-        right = tk.Frame(parent, bg=BG); right.pack(side="right")
-        tools = AnimatedMenuButton(right, "⚙ 工具", [
-            ("检查名称覆盖", None, self.on_check_drift),
-            ("解除 appinfo 只读锁定", None, self.on_unlock_appinfo),
-            None,
+            "down",
+            menu=True,
+        )
+        add(
+            cats,
+            "manage",
+            "管理收藏集",
+            lambda: [
+                ("新建收藏集", None, self.on_new_collection),
+                ("重命名当前收藏集", None, self.on_rename_collection),
+                ("删除当前收藏集", None, self.on_delete_collection),
+                None,
+                ("添加到收藏集…", None, self.on_add_to_collection),
+                ("从当前收藏集移除", None, self.on_remove_from_collection),
+            ],
+            "categories",
+            menu=True,
+        )
+        add(cats, "presets", "内置方案", self.on_presets, "applied", primary=True)
+
+    def _tools(self):
+        return [
+            ("翻译选中游戏", None, lambda: self.on_translate(selected=True)),
             ("导出清单", None, self.on_export),
-            ("导出备份", None, self.on_export_backup),
-            ("导入备份", None, self.on_import_backup),
-            None,
             ("补全原名", None, lambda: self._start_originals_fetch(force=True)),
             ("跳过未知原名", None, self._skip_unknown_originals),
             ("补全简介", None, self.on_fetch_descriptions),
             None,
-            ("设置", None, self.on_settings),
-        ])
-        tools.pack(side="left", padx=(0, 4))
-        danger = AnimatedMenuButton(right, "⚠ 复原", [
-            ("只复原游戏名称…", None, lambda: self.on_undo_all("names")),
-        ])
-        danger.pack(side="left")
+            ("检查名称覆盖", None, self.on_check_drift),
+            ("解除 appinfo 只读锁定", None, self.on_unlock_appinfo),
+            ("导出备份", None, self.on_export_backup),
+            ("导入备份", None, self.on_import_backup),
+            ("还原自动备份…", None, self.on_restore),
+            None,
+            ("全选当前列表", None, lambda: self.table.set_checked({r.appid for r in self.table.rows})),
+            ("取消勾选", None, self.table.clear_checked),
+            ("编辑名称", None, self._edit_selected_name),
+            ("编辑本地分类", None, self._edit_selected_category),
+            ("批量编辑本地分类…", None, self.on_batch),
+            ("撤销批量分类", None, self.on_undo_batch, not self.last_batch_snapshot),
+            None,
+            ("使用说明", None, self._show_help),
+            ("关于", None, self._show_about),
+            ("退出", None, self._on_close),
+        ]
 
-    def _build_inspector(self, parent):
-        head = tk.Frame(parent, bg=PANEL); head.pack(fill="x", padx=8, pady=(6, 2))
-        tk.Label(head, text="参考源", bg=PANEL, fg="#ffffff",
-                 font=("Microsoft YaHei UI", 10, "bold")).pack(side="left")
-        ttk.Button(head, text="收起", style="Small.TButton",
-                   command=self._toggle_inspector).pack(side="right")
-        self.inspector_notebook = ttk.Notebook(parent)
-        self.inspector_notebook.pack(fill="both", expand=True, padx=6, pady=4)
-        name_tab = tk.Frame(self.inspector_notebook, bg=BG)
-        self.inspector_notebook.add(name_tab, text="译名参考")
-        self.name_source_text = tk.Text(name_tab, height=12, bg=PANEL2, fg=FG,
-                                        relief="flat", wrap="word", font=("Microsoft YaHei UI", 9))
-        self.name_source_text.pack(fill="both", expand=True, padx=4, pady=4)
-        self.name_choice_var = tk.StringVar()
-        self.name_choice = ttk.Combobox(name_tab, textvariable=self.name_choice_var, state="readonly")
-        self.name_choice.pack(fill="x", padx=4, pady=2)
-        row = tk.Frame(name_tab, bg=BG); row.pack(fill="x", padx=4, pady=(2, 6))
-        ttk.Button(row, text="获取参考译名", style="Small.TButton",
-                   command=self._fetch_selected_sources).pack(side="left", padx=2)
-        ttk.Button(row, text="使用选中译名", style="Accent.TButton",
-                   command=self._use_selected_candidate).pack(side="left", padx=2)
-        ttk.Button(row, text="打开来源", style="Small.TButton",
-                   command=self._open_selected_source).pack(side="left", padx=2)
-        self._inspector_candidates = []
-
-    def _set_workspace(self, workspace: str, initial: bool = False) -> None:
-        if workspace not in {key for key, _label in WORKSPACES}:
+    def _set_workspace(self, workspace, initial=False):
+        if workspace not in self.action_frames:
             return
-        # Snapshot transitions are disabled: Windows DPI scaling makes a
-        # cropped screenshot visually unreliable.  The tab capsule still
-        # animates, while content changes atomically and without a flash.
-        self._cleanup_slide_overlay()
-        self._slide_ticket += 1
-        self._apply_workspace(workspace)
-
-    def _cleanup_slide_overlay(self) -> None:
-        overlay = getattr(self, "_slide_overlay", None)
-        self._slide_overlay = None
-        if overlay is not None:
-            try:
-                overlay.place_forget()
-                overlay.destroy()
-            except Exception:
-                pass
-
-    def _fit_preview_image(self, image, width: int, height: int):
-        if image.size == (width, height):
-            return image
-        try:
-            from PIL import Image
-            return image.resize((width, height), Image.LANCZOS)
-        except Exception:
-            return image
-
-    def _slide_workspace(self, workspace: str) -> None:
-        main = getattr(self, "main_frame", None)
-        if main is None:
-            self._apply_workspace(workspace)
-            return
-        try:
-            if not main.winfo_viewable() or main.winfo_width() < 150:
-                self._apply_workspace(workspace)
-                return
-            self._cleanup_slide_overlay()
-            self._slide_animator.cancel()
-            self._slide_ticket += 1
-            ticket = self._slide_ticket
-            from PIL import ImageGrab, ImageTk
-            main.update_idletasks()
-            x = main.winfo_rootx()
-            y = main.winfo_rooty()
-            w = max(150, main.winfo_width())
-            h = max(100, main.winfo_height())
-            image = ImageGrab.grab((x, y, x + w, y + h))
-            image = self._fit_preview_image(image, w, h)
-            photo = ImageTk.PhotoImage(image)
-            overlay = tk.Canvas(main, bg=BG, highlightthickness=0, bd=0)
-            overlay.place(x=0, y=0, width=w, height=h)
-            overlay.create_image(0, 0, image=photo, anchor="nw")
-            overlay.photo = photo
-            overlay.tk.call("raise", overlay._w)
-            self._slide_overlay = overlay
-            self._apply_workspace(workspace)
-
-            def move(t):
-                if ticket != self._slide_ticket or self._slide_overlay is not overlay:
-                    return
-                overlay.place(x=int(-w * t), y=0, width=w, height=h)
-
-            def done():
-                if ticket != self._slide_ticket:
-                    return
-                self._cleanup_slide_overlay()
-                self._slide_animator = Animator(self.root)
-
-            self._slide_animator.animate(260, move, done)
-        except Exception:
-            self._cleanup_slide_overlay()
-            self._apply_workspace(workspace)
-
-    def _apply_workspace(self, workspace: str) -> None:
+        changed = self.workspace != workspace
         self.workspace = workspace
-        for key, frame in getattr(self, "action_frames", {}).items():
-            if key == workspace:
-                if not frame.winfo_ismapped():
-                    frame.pack(side="left")
+        self.page_title.set("名称翻译" if workspace == "names" else "分类整理")
+        for key, frame in self.action_frames.items():
+            b = self.nav_buttons[key]
+            b.active = key == workspace
+            b.draw()
+            if b.active:
+                frame.pack(side="left")
             else:
                 frame.pack_forget()
-        try:
-            self.tabbar.set_active(workspace)
-        except Exception:
-            pass
-        if hasattr(self, "table"):
-            self.table.set_profile(workspace)
+        self.table.set_profile(workspace)
         self._update_action_state()
-        if getattr(self, "ctx", None):
+        if self.ctx:
             self.refresh_table()
+            self.refresh_sidebar()
+        if changed and not initial:
+            self.library_card.highlight()
 
-    def _wipe_to(self, workspace: str) -> None:
-        if not hasattr(self, "scene_overlay") or not hasattr(self, "main_frame"):
-            self._apply_workspace(workspace)
-            return
-        main = self.main_frame
-        width = max(200, main.winfo_width() or 900)
-        canvas = self.scene_overlay
-        canvas.place(x=width, y=0, width=width, relheight=1)
-        canvas.tk.call("raise", canvas._w)
-        canvas.delete("all")
-        canvas.create_rectangle(0, 0, width, main.winfo_height() or 600,
-                                fill="#101821", outline="")
-        canvas.create_rectangle(2, 0, 5, main.winfo_height() or 600,
-                                fill="#2f80b7", outline="")
-        self._wipe_animator.cancel()
-
-        def cover(t):
-            canvas.place(x=int(width * (1 - t)), y=0, width=width, relheight=1)
-
-        def covered():
-            try:
-                self._apply_workspace(workspace)
-            except Exception:
-                canvas.place_forget()
-                raise
-
-            def reveal(t):
-                canvas.place(x=int(-width * t), y=0, width=width, relheight=1)
-
-            def done():
-                canvas.place_forget()
-
-            self._wipe_animator.animate(210, reveal, done)
-
-        self._wipe_animator.animate(150, cover, covered)
-
-    def _toggle_inspector(self) -> None:
-        if not hasattr(self, "inspector"):
-            return
+    def _toggle_inspector(self):
+        self.inspector_visible = not self.inspector_visible
         if self.inspector_visible:
-            start = self.inspector.winfo_width() or 320
-            def shrink(t):
-                try:
-                    self.inspector.configure(width=max(0, int(320 * (1 - t))))
-                except Exception:
-                    pass
-            def done():
-                self.inspector.pack_forget()
-                self.inspector_visible = False
-            self._inspector_animator.animate(180, shrink, done)
+            self.inspector.grid()
+            self.refresh_inspector()
+            self.inspector.highlight()
         else:
-            self.inspector.configure(width=0)
-            self.inspector.pack(side="right", fill="y", padx=(8, 0), before=None)
-            self.inspector_visible = True
-            def grow(t):
-                try:
-                    self.inspector.configure(width=int(320 * t))
-                except Exception:
-                    pass
-            self._inspector_animator.animate(220, grow)
+            self.inspector.grid_remove()
+        self.pane_button.active = self.inspector_visible
+        self.pane_button.draw()
 
-    def _update_action_state(self) -> None:
-        if not hasattr(self, "buttons"):
-            return
-        selected = bool(self.table.active_ids()) if hasattr(self, "table") else False
-        any_names = any(str(self.ctx.state.get_app(g.appid).get("zh_name") or "").strip()
-                        for g in self.ctx.games) if self.ctx else False
-        has_collection = bool(getattr(self, "_collection_name", ""))
-        for key, button in self.buttons.items():
-            enabled = True
-            if key.startswith("apply_sel") or key in ("batch", "add_to_collection"):
-                enabled = selected
-            elif key in ("rename_collection", "delete_collection", "remove_from_collection"):
-                enabled = has_collection
-            elif key == "undo_batch":
-                enabled = self.last_batch_snapshot is not None
-            elif key == "apply_names":
-                enabled = any_names
-            if self.busy:
-                enabled = False
-            button.configure(state="normal" if enabled else "disabled")
-        if hasattr(self, "cancel_btn"):
-            self.cancel_btn.configure(state="normal" if self.busy else "disabled")
+    def _update_action_state(self):
+        for button in (*self.buttons.values(), self.settings_btn):
+            button.configure(state="disabled" if self.busy else "normal")
+        if self.busy:
+            if self._active_task in {
+                "translate",
+                "originals",
+                "auto_new_translate",
+                "fetch_desc",
+            }:
+                self.cancel_btn.configure(state="disabled" if self.cancel_flag else "normal")
+                self.cancel_btn.pack(side="right", padx=4, before=self.status_label)
+            else:
+                self.cancel_btn.pack_forget()
+            self.progress.pack(side="right", padx=8, before=self.status_label)
+        else:
+            self.cancel_btn.pack_forget()
+            self.progress.pack_forget()
 
     def _edit_selected_name(self):
+        if self.busy:
+            return
         appid = self._selected_appid()
-        if appid is not None: self._open_name(appid)
+        if appid is not None:
+            self._open_name(appid)
+        else:
+            messagebox.showinfo("编辑名称", "请先单击一款游戏。", parent=self.root)
 
     def _edit_selected_category(self):
+        if self.busy:
+            return
         appid = self._selected_appid()
-        if appid is not None: self._open_category(appid)
+        if appid is not None:
+            self._open_category(appid)
+        else:
+            messagebox.showinfo("编辑本地分类", "请先单击一款游戏。", parent=self.root)
 
     def _show_help(self):
         path = paths.app_dir() / "README.md"
         if path.is_file():
-            try: os.startfile(str(path)); return
-            except Exception: pass
+            try:
+                os.startfile(str(path))
+                return
+            except Exception:
+                pass
         messagebox.showinfo("使用说明", "README.md 位于程序目录。", parent=self.root)
 
     def _show_about(self):
@@ -2303,4 +2409,3 @@ def main() -> None:
     root = tk.Tk()
     SteamZhApp(root)
     root.mainloop()
-

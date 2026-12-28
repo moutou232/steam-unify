@@ -121,6 +121,8 @@ def scan_user_collections(namespace: list) -> dict[str, list[dict]]:
         key, rec = item
         if not key.startswith(COLLECTION_PREFIX) or rec.get("is_deleted"):
             continue
+        if key[len(COLLECTION_PREFIX):] in SYSTEM_IDS:
+            continue
         name = _record_name(rec).strip()
         if not name:
             continue
@@ -171,6 +173,8 @@ def sync_collections(
     computed: dict[str, list[int]],
     managed_ids: dict[str, list[str]] | None = None,
     owned_ids: dict[str, list[str]] | None = None,
+    *,
+    scope: set[int] | None = None,
 ) -> tuple[int, int, list[str]]:
     """Create/update ALL same-name static collections.
 
@@ -205,7 +209,8 @@ def sync_collections(
         for cid in managed_ids.get(category, []):
             key = COLLECTION_PREFIX + cid
             rec = by_key.get(key)
-            if rec is not None and not rec.get("is_deleted") and _is_static(rec):
+            if (cid not in SYSTEM_IDS and rec is not None and _is_static(rec)
+                    and _record_name(rec).strip().casefold() == category.casefold()):
                 candidates[key] = rec
 
         # 2) ALL live static collections with the same name.
@@ -254,14 +259,19 @@ def sync_collections(
             except (json.JSONDecodeError, TypeError):
                 value = {"id": cid, "name": category}
             current = sorted(int(x) for x in value.get("added", []) if str(x).lstrip("-").isdigit())
+            desired = target
+            removed = []
+            if scope is not None:
+                desired = sorted((set(current) - scope) | set(target))
+                removed = [x for x in value.get("removed", []) if int(x) not in scope]
             if (
-                current == target
-                and not value.get("removed")
+                current == desired
+                and value.get("removed", []) == removed
                 and str(value.get("name") or "") == category
             ):
                 continue
-            value["added"] = target
-            value["removed"] = []
+            value["added"] = desired
+            value["removed"] = removed
             value["name"] = category
             value["id"] = cid
             record["value"] = json.dumps(value, ensure_ascii=False, separators=(",", ":"))

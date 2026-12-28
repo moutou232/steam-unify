@@ -97,6 +97,22 @@ class PlanTests(unittest.TestCase):
             preview = collection_plan.match_plan(ctx, plan)
             self.assertEqual(preview.collections[0].appids, [2])
 
+    def test_merge_does_not_reintroduce_removed_members(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ctx = make_ctx(root)
+            ns = collections.load_json_array(ctx.env.namespace_file)
+            data = json.loads(ns[0][1]["value"])
+            data["removed"] = [2]
+            ns[0][1]["value"] = json.dumps(data)
+            collections.write_json_array(ctx.env.namespace_file, ns)
+            plan = collection_plan.Plan("p", [collection_plan.PlanCollection("视觉小说", [1])])
+            preview = collection_plan.match_plan(ctx, plan)
+            with mock.patch.object(collection_plan.apply, "BACKUP_ROOT", root / "backups"), \
+                 mock.patch.object(steamenv, "steam_running", return_value=False):
+                collection_plan.apply_preview(ctx, preview, restart=False)
+            self.assertEqual(collection_plan.read_live_collections(ctx)[0].appids, [1])
+
     def test_apply_creates_and_merges(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

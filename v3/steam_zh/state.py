@@ -2,24 +2,26 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 import json
 import os
 import re
 import time
+import threading
 from pathlib import Path
 from typing import Any
 
-from . import paths
+from . import paths, __version__
 
 DATA_DIR = paths.data_dir()
 STATE_PATH = DATA_DIR / "state.json"
 SETTINGS_PATH = DATA_DIR / "settings.json"
 
-APP_VERSION = "3.1.4"
+APP_VERSION = __version__
 
 # Bumped whenever a settings default changes in a way that must reach existing
 # installs once.  Users who toggle the value afterwards keep their choice.
-SETTINGS_REV = 4
+SETTINGS_REV = 5
 
 
 DEFAULT_SETTINGS: dict[str, Any] = {
@@ -40,13 +42,13 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "window_mode": "maximized",
     "window_geometry": "",
     "source_priority": [
-        "xiaoheihe",
-        "steam_official",
         "dictionary",
+        "steam_official",
+        "steam_browse",
+        "xiaoheihe",
         "steam_store",
-        "3dm",
         "steam_china",
-        "steamdb",
+        "3dm",
         "mymemory",
     ],
 }
@@ -71,7 +73,15 @@ def _load(path: Path, default: Any) -> Any:
         return default
 
 
+_WRITE_LOCK = threading.Lock()
+
+
 def _atomic_write_json(path: Path, data: Any) -> None:
+    with _WRITE_LOCK:
+        _write_json(path, data)
+
+
+def _write_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(
@@ -94,7 +104,7 @@ class State:
             self.data["locked_shards"] = []
         self._normalize_collections()
         for key, value in DEFAULT_SETTINGS.items():
-            self.data["settings"].setdefault(key, value)
+            self.data["settings"].setdefault(key, deepcopy(value))
 
     def _normalize_collections(self) -> None:
         cols = self.collections
@@ -132,7 +142,23 @@ class State:
 
     @classmethod
     def load(cls) -> "State":
-        return cls(_load(STATE_PATH, {}))
+        try:
+            data = json.loads(STATE_PATH.read_text(encoding="utf-8-sig"))
+        except FileNotFoundError:
+            return cls()
+        except (ValueError, OSError) as exc:
+            raise ValueError(f"无法读取 {STATE_PATH}，已停止以保留原文件。请检查文件或恢复备份。") from exc
+        return cls.from_saved_data(data)
+
+    @classmethod
+    def from_saved_data(cls, data: Any) -> "State":
+        if not isinstance(data, dict) or not isinstance(data.get("apps"), dict):
+            raise ValueError("state.json 缺少有效的游戏记录，已停止写入")
+        if any(not key.isdecimal() or not isinstance(rec, dict) for key, rec in data["apps"].items()):
+            raise ValueError("state.json 包含损坏的游戏记录，已停止写入")
+        if not isinstance(data.get("settings", {}), dict):
+            raise ValueError("state.json 的设置格式错误")
+        return cls(data)
 
     def save(self) -> None:
         _atomic_write_json(STATE_PATH, self.data)
@@ -213,6 +239,7 @@ class State:
             else:
                 if (
                     not current_is_cjk
+                    and not rec.get("orig_verified")
                     and current != zh
                     and current != orig
                     and str(rec.get("source") or "") != "original"
@@ -242,7 +269,7 @@ class State:
         raw = _load(SETTINGS_PATH, {})
         if not isinstance(raw, dict):
             raw = {}
-        data = dict(DEFAULT_SETTINGS)
+        data = deepcopy(DEFAULT_SETTINGS)
         data.update(raw)
         motion = data.get("ui_motion")
         if isinstance(motion, bool):
@@ -251,7 +278,10 @@ class State:
             data["ui_motion"] = "full"
         # Migrate only the exact old default order.  A user-customized order
         # must never be overwritten.
-        if raw.get("source_priority") == OLD_SOURCE_PRIORITY:
+        if raw.get("source_priority") in (OLD_SOURCE_PRIORITY, [
+            "xiaoheihe", "steam_official", "dictionary", "steam_store", "3dm",
+            "steam_china", "steamdb", "mymemory",
+        ]):
             data["source_priority"] = list(DEFAULT_SETTINGS["source_priority"])
         _migrate_settings(data, raw)
         return data
@@ -267,10 +297,23 @@ def _migrate_settings(data: dict[str, Any], raw: dict[str, Any]) -> None:
         rev = int(raw.get("settings_rev") or 0)
     except (TypeError, ValueError):
         rev = 0
-    if rev < SETTINGS_REV:
+    if rev < 5 and raw.get("source_priority") == [
+        "xiaoheihe", "steam_official", "dictionary", "steam_browse",
+        "steam_store", "steam_china", "3dm", "mymemory",
+    ]:
+        data["source_priority"] = list(DEFAULT_SETTINGS["source_priority"])
+    if rev < 4:
         # v3.1.4: the appinfo read-only lock became the recommended default.
         data["lock_appinfo"] = True
     data["settings_rev"] = SETTINGS_REV
+
+
+def stage_name(rec: dict[str, Any], name: str) -> None:
+    """A draft must be explicitly applied before Steam repair can use it."""
+    if name != rec.get("zh_name"):
+        rec.pop("restored", None)
+        rec["applied"] = False
+    rec["zh_name"] = name
 
 
 def now_ts() -> int:

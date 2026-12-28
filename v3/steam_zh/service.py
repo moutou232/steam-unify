@@ -25,7 +25,6 @@ class Context:
     new_appids: set[int] = field(default_factory=set)
     warnings: list[str] = field(default_factory=list)
     originals_pending: set[int] = field(default_factory=set)
-    undo_prepared: bool = False
 
 
 def make_env(settings: dict) -> steamenv.SteamEnv:
@@ -36,19 +35,22 @@ def make_env(settings: dict) -> steamenv.SteamEnv:
     return env
 
 
-def load_context(settings: dict) -> Context:
-    paths.ensure_data()
+def load_context(settings: dict, *, read_only: bool = False) -> Context:
+    if not read_only:
+        paths.ensure_data()
     env = make_env(settings)
     st = State.load()
-    category_state.migrate(st)
+    if not read_only:
+        category_state.migrate(st)
     existing_ids = set(st.apps)
     # Collection IDs are per Steam account.  If the active account changed,
     # forget the previous account's IDs; apply() will adopt same-name
     # collections on the new account when possible.
     previous_account = str(st.data.get("account") or "")
     if previous_account and previous_account != env.account:
-        st.data["collections"] = {}
-        st.save()
+        st.collections.clear()
+        st.collection_ids.clear()
+        st.collection_owned.clear()
     st.data["account"] = env.account
     scan_warnings: list[str] = []
     games = metadata.scan(
@@ -66,8 +68,7 @@ def load_context(settings: dict) -> Context:
         new_appids={g.appid for g in games if str(g.appid) not in existing_ids},
         warnings=scan_warnings,
     )
-    merge_state(ctx)
-    st.save()
+    merge_state(ctx, read_only=read_only)
     return ctx
 
 
@@ -83,10 +84,11 @@ def _attach_originals(ctx: Context) -> None:
             game.category_evidence = []
 
 
-def merge_state(ctx: Context) -> None:
+def merge_state(ctx: Context, *, read_only: bool = False) -> None:
     ctx.state.merge_games(ctx.games)
-    repair = originals.repair_state(ctx.state, ctx.games, fetch=False)
-    ctx.originals_pending = set(repair.pending)
+    if not read_only:
+        repair = originals.repair_state(ctx.state, ctx.games, fetch=False)
+        ctx.originals_pending = set(repair.pending)
     _attach_originals(ctx)
     results = scoring.classify_all(ctx.games)
     for g in ctx.games:
@@ -115,7 +117,8 @@ def merge_state(ctx: Context) -> None:
                 reasons=result.reasons,
                 locked=False,
             )
-    ctx.state.save()
+    if not read_only:
+        ctx.state.save()
 
 
 def auto_categorize(ctx: Context) -> dict[int, str]:
@@ -198,34 +201,6 @@ def prepare_originals(ctx: Context) -> originals.RepairResult:
     return result
 
 
-def prepare_undo(
-    ctx: Context,
-    proxy: str | None = None,
-    progress: Callable[[int, int, int], None] | None = None,
-    should_stop: Callable[[], bool] | None = None,
-) -> originals.UndoPreparation:
-    originals.repair_state(
-        ctx.state,
-        ctx.games,
-        fetch=True,
-        proxy=proxy,
-        progress=progress,
-        should_stop=should_stop,
-    )
-    result = originals.prepare_undo(
-        ctx.env,
-        ctx.state,
-        proxy=proxy,
-        progress=progress,
-        should_stop=should_stop,
-    )
-    ctx.originals_pending = set(result.pending)
-    ctx.undo_prepared = True
-    _attach_originals(ctx)
-    ctx.state.save()
-    return result
-
-
 def auto_translate(
     ctx: Context,
     use_network: bool = True,
@@ -248,16 +223,20 @@ def auto_translate(
     )
 
 
-def reset_undo_names(ctx: Context, log: Callable[[str], None] | None = None) -> int:
+def reset_undo_names(ctx: Context, log: Callable[[str], None] | None = None, *,
+                     appids: set[int] | None = None) -> int:
     """Re-enable explicit auto-translation for records restored by undo.
 
     Only records marked source="original" are touched.  Manual edits are
     source="manual" and are intentionally preserved.
     """
     changed = 0
-    for rec in ctx.state.apps.values():
-        if str(rec.get("source") or "") != "original":
+    for key,rec in ctx.state.apps.items():
+        if appids is not None and int(key) not in appids:
             continue
+        if rec.get("skipped") or str(rec.get("source") or "") != "original":
+            continue
+        rec.pop("restored", None)
         rec["zh_name"] = ""
         rec["source"] = ""
         rec["detail"] = ""
@@ -302,9 +281,10 @@ def collection_cleanup_count(ctx: Context) -> int:
         return 0
 
 
-def counts(ctx: Context) -> dict[str, int]:
+def counts(ctx: Context, *, games=None) -> dict[str, int]:
+    scope = ctx.games if games is None else games
     out = {
-        "total": len(ctx.games),
+        "total": len(scope),
         "installed": 0,
         "official": 0,
         "dictionary": 0,
@@ -315,12 +295,14 @@ def counts(ctx: Context) -> dict[str, int]:
         "missing": 0,
         "applied": 0,
     }
-    for g in ctx.games:
+    for g in scope:
         rec = ctx.state.get_app(g.appid)
         out["installed"] += 1 if g.installed else 0
         src = str(rec.get("source") or "")
         if rec.get("applied"):
             out["applied"] += 1
+        if rec.get("skipped"):
+            continue
         if not rec.get("zh_name"):
             out["missing"] += 1
         elif src in ("steam_official", "steam_china"):
@@ -331,7 +313,9 @@ def counts(ctx: Context) -> dict[str, int]:
             out["machine"] += 1
         elif src in ("3dm", "xiaoheihe", "steamdb"):
             out["community"] += 1
-        elif src in out:
+        elif src in ("steam_store", "steam_browse"):
+            out["steam"] += 1
+        elif src in ("manual", "steam", "machine"):
             out[src] += 1
         elif src == "already":
             out["official"] += 1
@@ -479,12 +463,13 @@ def do_unlock_names(ctx: Context) -> int:
     return guard.unlock_shards(ctx.env, ctx.state)
 
 
-def latest_backups(limit: int = 10) -> list[Path]:
+def latest_backups(limit: int = 10, account: str | None = None) -> list[Path]:
     base = apply.BACKUP_ROOT
     if not base.is_dir():
         return []
     dirs = [
-        p for p in base.iterdir() if p.is_dir() and (p / "manifest.json").is_file()
+        p for p in base.iterdir() if p.is_dir() and (owner := apply.full_backup_account(p))
+        and (account is None or owner == account)
     ]
-    dirs.sort(key=lambda p: p.name, reverse=True)
+    dirs.sort(key=lambda p: p.stat().st_mtime_ns, reverse=True)
     return dirs[:limit]

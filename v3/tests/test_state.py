@@ -33,11 +33,11 @@ class StateTests(unittest.TestCase):
         st.merge_games([g])
         self.assertEqual(st.get_app(2)["orig_name"], "New English Name")
 
-    def test_default_settings_show_all_known_and_xiaoheihe_first(self):
+    def test_default_settings_show_all_known_and_dictionary_first(self):
         self.assertTrue(state_module.DEFAULT_SETTINGS["all_known"])
         self.assertFalse(state_module.DEFAULT_SETTINGS["auto_translate_new"])
         self.assertEqual(
-            state_module.DEFAULT_SETTINGS["source_priority"][0], "xiaoheihe"
+            state_module.DEFAULT_SETTINGS["source_priority"][0], "dictionary"
         )
 
     def test_fresh_state_has_no_translated_names(self):
@@ -74,7 +74,7 @@ class StateTests(unittest.TestCase):
             }), encoding="utf-8")
             with mock.patch.object(state_module, "SETTINGS_PATH", path):
                 loaded = State.load_settings()
-            self.assertEqual(loaded["source_priority"][0], "xiaoheihe")
+            self.assertEqual(loaded["source_priority"][0], "dictionary")
 
     def test_custom_source_priority_is_preserved(self):
         custom = ["3dm", "xiaoheihe", "steam_store"]

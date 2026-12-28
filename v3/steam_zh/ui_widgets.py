@@ -1,37 +1,32 @@
-"""Custom dark-theme table with multi-select checkboxes and colored tag pills.
-
-Tkinter's Treeview can only use one foreground/background per cell, so the
-category column is drawn on a Canvas.  The table holds at most a few hundred
-rows, so drawing every row is cheap; the scrollbar is native Canvas scrolling.
-"""
+"""Virtualized game list with local header art and aligned title columns."""
 
 from __future__ import annotations
 
-import math
-import time
-from .ui_anim import lerp_color
+from . import ui_art, ui_theme as T
+from .ui_anim import Animator, lerp, lerp_color
 import tkinter as tk
 import tkinter.font as tkfont
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Callable
 
 from . import ui_theme as _theme
+
 BG = _theme.BG
 PANEL = _theme.SURFACE
 PANEL2 = _theme.SURFACE_2
-HEADER = _theme.SURFACE
+HEADER = "#1e2131"
 FG = _theme.TEXT
 MUTED = _theme.MUTED
 ACCENT = _theme.ACCENT
 ZEBRA = "#151d27"
-HOVER = "#1a2735"
+HOVER = "#20253a"
 SELECTED = _theme.SELECTION
 BORDER = _theme.BORDER
 SUCCESS = _theme.SUCCESS
 WARNING = _theme.WARNING
 DANGER = _theme.DANGER
-TROUGH = "#111923"
-THUMB = "#465b70"
+TROUGH = PANEL
+THUMB = "#51587a"
 
 CATEGORY_COLORS: dict[str, str] = {
     "视觉小说": "#9b6dff",
@@ -56,39 +51,58 @@ CATEGORY_COLORS: dict[str, str] = {
     "其他": "#7d8a96",
 }
 
-COLUMNS: list[tuple[str, str, int, str]] = [
-    ("check", "", 28, "center"),
-    ("game", "游戏名 / 原名", 290, "w"),
-    ("categories", "收藏集", 225, "w"),
-    ("status", "状态", 64, "center"),
-]
-
-COLUMN_PROFILES: dict[str, list[tuple[str, str, int, str]]] = {
-    "names": [
-        ("check", "", 28, "center"),
-        ("game", "游戏名 / 原名", 520, "w"),
-        ("status", "状态", 72, "center"),
-    ],
-    "categories": [
-        ("check", "", 28, "center"),
-        ("game", "游戏名 / 原名", 300, "w"),
-        ("categories", "收藏集", 300, "w"),
-        ("status", "状态", 72, "center"),
-    ],
-    "both": COLUMNS,
-}
-
-ROW_H = 44
+ROW_H = 60
 HEADER_H = 38
-PILL_H = 20
+PILL_H = 24
 
 
-def _round_rect(canvas: tk.Canvas, x1: float, y1: float, x2: float, y2: float,
-                r: float, **kwargs: Any) -> int:
+def columns_for(profile, width):
+    """Allocate the available width before resorting to horizontal scroll."""
+    width = max(488, width)
+    area = width - 44 - 94
+    source = min(118, width - 620) if profile == "names" and width >= 720 else 0
+    game = max(200, int((area - source) * 0.56))
+    cols = [
+        ("check", "", 44, "center"),
+        ("game", "游戏名称" if profile == "categories" else "游戏 / 原名", game, "w"),
+    ]
+    if profile == "categories":
+        cols.append(("categories", "Steam 收藏集", area - game, "w"))
+    else:
+        cols.append(("zh", "中文译名", area - game - source, "w"))
+        if source:
+            cols.append(("source", "翻译来源", source, "w"))
+    return cols + [("status", "名称状态" if profile == "categories" else "翻译状态", 94, "w")]
+
+
+def _round_rect(
+    canvas: tk.Canvas, x1: float, y1: float, x2: float, y2: float, r: float, **kwargs: Any
+) -> int:
     points = [
-        x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r,
-        x2, y2 - r, x2, y2, x2 - r, y2, x1 + r, y2,
-        x1, y2, x1, y2 - r, x1, y1 + r, x1, y1,
+        x1 + r,
+        y1,
+        x2 - r,
+        y1,
+        x2,
+        y1,
+        x2,
+        y1 + r,
+        x2,
+        y2 - r,
+        x2,
+        y2,
+        x2 - r,
+        y2,
+        x1 + r,
+        y2,
+        x1,
+        y2,
+        x1,
+        y2 - r,
+        x1,
+        y1 + r,
+        x1,
+        y1,
     ]
     return canvas.create_polygon(points, smooth=True, splinesteps=10, **kwargs)
 
@@ -103,9 +117,31 @@ class TableRow:
     status: str
     installed: bool
     raw: Any = None
+    local_name: bool = False
 
 
-class FloatingScrollbar(tk.Canvas):
+class _AutoHideBar(tk.Canvas):
+    _hide_after: str | None = None
+
+    def _cancel_hide(self):
+        if self._hide_after is not None:
+            self.after_cancel(self._hide_after)
+            self._hide_after = None
+
+    def _schedule_hide(self):
+        self._cancel_hide()
+        self._hide_after = self.after(1200, self._hide)
+
+    def _hide(self):
+        self._hide_after = None
+        self.place_forget()
+
+    def destroy(self):
+        self._cancel_hide()
+        super().destroy()
+
+
+class FloatingScrollbar(_AutoHideBar):
     """A slim rounded scrollbar that fades in while scrolling."""
 
     def __init__(self, parent, command, width: int = 9):
@@ -114,7 +150,7 @@ class FloatingScrollbar(tk.Canvas):
         self._first = 0.0
         self._last = 1.0
         self._drag_y: float | None = None
-        self._hide_after: str | None = None
+        self.bind("<Configure>", lambda _e: self._draw())
         self.bind("<Enter>", lambda _e: self._show())
         self.bind("<Leave>", lambda _e: self._schedule_hide())
         self.bind("<ButtonPress-1>", self._press)
@@ -127,27 +163,17 @@ class FloatingScrollbar(tk.Canvas):
             self._first, self._last = float(first), float(last)
         except (TypeError, ValueError):
             return
+        if self._last - self._first >= 0.9999:
+            self.place_forget()
+            return
         self._show()
         self._schedule_hide()
         self._draw()
 
     def _show(self):
-        if self._hide_after:
-            try:
-                self.after_cancel(self._hide_after)
-            except Exception:
-                pass
-            self._hide_after = None
+        self._cancel_hide()
         self.place(relx=1.0, x=-10, y=2, rely=0, relheight=1.0)
         self.tk.call("raise", self._w)
-
-    def _schedule_hide(self):
-        if self._hide_after:
-            try:
-                self.after_cancel(self._hide_after)
-            except Exception:
-                pass
-        self._hide_after = self.after(1200, self.place_forget)
 
     def _geometry(self):
         h = max(1, self.winfo_height())
@@ -186,7 +212,7 @@ class FloatingScrollbar(tk.Canvas):
         self._draw()
 
 
-class FloatingHScrollbar(tk.Canvas):
+class FloatingHScrollbar(_AutoHideBar):
     """Slim rounded horizontal scrollbar with auto-hide."""
 
     def __init__(self, parent, command):
@@ -195,7 +221,7 @@ class FloatingHScrollbar(tk.Canvas):
         self._first = 0.0
         self._last = 1.0
         self._drag_x: float | None = None
-        self._hide_after: str | None = None
+        self.bind("<Configure>", lambda _e: self._draw())
         self.bind("<Enter>", lambda _e: self._show())
         self.bind("<Leave>", lambda _e: self._schedule_hide())
         self.bind("<ButtonPress-1>", self._press)
@@ -208,27 +234,17 @@ class FloatingHScrollbar(tk.Canvas):
             self._first, self._last = float(first), float(last)
         except (TypeError, ValueError):
             return
+        if self._last - self._first >= 0.9999:
+            self.place_forget()
+            return
         self._show()
         self._schedule_hide()
         self._draw()
 
     def _show(self):
-        if self._hide_after:
-            try:
-                self.after_cancel(self._hide_after)
-            except Exception:
-                pass
-            self._hide_after = None
+        self._cancel_hide()
         self.place(relx=0, rely=1.0, y=-9, relwidth=1.0)
         self.tk.call("raise", self._w)
-
-    def _schedule_hide(self):
-        if self._hide_after:
-            try:
-                self.after_cancel(self._hide_after)
-            except Exception:
-                pass
-        self._hide_after = self.after(1200, self.place_forget)
 
     def _geometry(self):
         w = max(1, self.winfo_width())
@@ -284,37 +300,29 @@ class TagTable(tk.Frame):
         self.selected: set[int] = set()
         self.checked: set[int] = set()
         self.hover_appid: int | None = None
-        self._wheel_job: str | None = None
-        self._pulse_job: str | None = None
-        self._pulse_phase = 0.0
-        self._insert_job: str | None = None
-        self._new_rows: dict[int, float] = {}
+        self._hover_y: int | None = None
+        self._wheel = Animator(self)
+        self._wheel_target = None
+        self._hover_motion = Animator(self)
+        self._backgrounds: dict[int, int] = {}
+        self._fading_row = None
         self.sort_key = ""
         self.sort_desc = True
-        self._render_after: str | None = None
         self._scroll_render: str | None = None
         self._last_selected: int | None = None
-        self.columns = list(COLUMNS)
-
-        self.body_font = tkfont.Font(family="Microsoft YaHei UI", size=10)
-        self.small_font = tkfont.Font(family="Microsoft YaHei UI", size=9)
-        self.bold_font = tkfont.Font(family="Microsoft YaHei UI", size=10, weight="bold")
-        self.header_font = tkfont.Font(family="Microsoft YaHei UI", size=9, weight="bold")
-
-        total_w = sum(c[2] for c in self.columns)
-        self.total_width = total_w
-        self.x_offsets: dict[str, tuple[int, int]] = {}
-        x = 0
-        for key, _title, width, _anchor in self.columns:
-            self.x_offsets[key] = (x, x + width)
-            x += width
+        self.profile = "names"
+        self.covers = ui_art.Covers()
+        self.body_font = tkfont.Font(family=T.FONT, size=-14)
+        self.small_font = tkfont.Font(family=T.FONT, size=-12)
+        self.header_font = tkfont.Font(family=T.FONT, size=-13)
+        self.columns = []
+        self.total_width = total_w = 488
+        self.x_offsets = {}
 
         self.grid_rowconfigure(1, weight=1)
         self.grid_columnconfigure(0, weight=1)
 
-        self.header = tk.Canvas(
-            self, height=HEADER_H, bg=HEADER, highlightthickness=0, bd=0
-        )
+        self.header = tk.Canvas(self, height=HEADER_H, bg=HEADER, highlightthickness=0, bd=0)
         self.header.grid(row=0, column=0, sticky="ew")
         self.header.configure(scrollregion=(0, 0, total_w, HEADER_H))
 
@@ -324,8 +332,12 @@ class TagTable(tk.Frame):
         wrap.grid_columnconfigure(0, weight=1)
 
         self.canvas = tk.Canvas(
-            wrap, bg=PANEL, highlightthickness=0, bd=0,
-            yscrollincrement=ROW_H // 2, takefocus=True,
+            wrap,
+            bg=PANEL,
+            highlightthickness=0,
+            bd=0,
+            yscrollincrement=ROW_H // 2,
+            takefocus=True,
         )
         self.canvas.grid(row=0, column=0, sticky="nsew")
         self.vsb = FloatingScrollbar(wrap, command=self._yview)
@@ -356,23 +368,26 @@ class TagTable(tk.Frame):
 
     # ---------------------------------------------------------------- data
     def set_profile(self, profile: str) -> None:
-        columns = COLUMN_PROFILES.get(profile, COLUMNS)
-        if columns is self.columns:
+        if self.profile != profile:
+            self.profile = profile
+            self.render()
+
+    def _layout_columns(self):
+        columns = columns_for(self.profile, self.canvas.winfo_width())
+        if self.columns == columns:
             return
-        self.columns = list(columns)
-        self.total_width = sum(c[2] for c in self.columns)
+        self.columns = columns
         self.x_offsets = {}
         x = 0
-        for key, _title, width, _anchor in self.columns:
+        for key, _, width, _anchor in columns:
             self.x_offsets[key] = (x, x + width)
             x += width
-        self.header.configure(scrollregion=(0, 0, self.total_width, HEADER_H))
-        self.canvas.configure(
-            scrollregion=(0, 0, self.total_width, max(ROW_H, ROW_H * len(self.rows)))
-        )
-        self.render()
+        self.total_width = x
+        self.header.configure(scrollregion=(0, 0, x, HEADER_H))
+        self.canvas.configure(scrollregion=(0, 0, x, max(ROW_H, len(self.rows) * ROW_H)))
 
     def set_rows(self, rows: list[TableRow]) -> None:
+        self._stop_wheel()
         self.rows = rows
         visible = {r.appid for r in rows}
         self.checked &= visible
@@ -380,7 +395,6 @@ class TagTable(tk.Frame):
         self.hover_appid = None
         self.canvas.configure(scrollregion=(0, 0, self.total_width, max(ROW_H, ROW_H * len(rows))))
         self.render()
-        self._start_pulse()
         self._notify()
 
     def set_checked(self, ids: set[int]) -> None:
@@ -395,7 +409,7 @@ class TagTable(tk.Frame):
         return set(self.checked)
 
     def active_ids(self) -> set[int]:
-        return set(self.checked) | set(self.selected)
+        return set(self.checked or self.selected)
 
     def select_all_checked(self) -> None:
         visible = {r.appid for r in self.rows}
@@ -412,6 +426,7 @@ class TagTable(tk.Frame):
         self._notify()
 
     def scroll_to_top(self) -> None:
+        self._stop_wheel()
         self.canvas.yview_moveto(0)
 
     # -------------------------------------------------------------- drawing
@@ -420,159 +435,194 @@ class TagTable(tk.Frame):
         if font.measure(text) <= width:
             return text
         ell = "…"
-        while text and font.measure(text + ell) > width:
-            text = text[:-1]
-        return text + ell if text else ""
+        lo, hi = 0, len(text)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if font.measure(text[:mid] + ell) <= width:
+                lo = mid
+            else:
+                hi = mid - 1
+        return text[:lo] + ell if lo else ""
 
     def _pill(self, x: float, y: float, category: str, max_right: float) -> float:
-        color = CATEGORY_COLORS.get(category, "#7d8a96")
+        color = lerp_color(CATEGORY_COLORS.get(category, ACCENT), "#ffffff", 0.30)
         text = self._fit(category, max(30, max_right - x - 18), self.small_font)
         width = self.small_font.measure(text) + 16
         if x + width > max_right:
             return x
-        _round_rect(self.canvas, x, y, x + width, y + PILL_H, 8, fill=color, outline="")
+        _round_rect(
+            self.canvas, x, y, x + width, y + PILL_H, 8, fill=lerp_color(PANEL, color, 0.14), outline=""
+        )
         self.canvas.create_text(
-            x + width / 2, y + PILL_H / 2, text=text, fill="#10161d",
-            font=self.small_font, anchor="center",
+            x + width / 2,
+            y + PILL_H / 2,
+            text=text,
+            fill=color,
+            font=self.small_font,
+            anchor="center",
         )
         return x + width + 5
 
+    def _checkbox(self, c, y, active, partial=False):
+        _round_rect(
+            c,
+            14,
+            y - 7,
+            28,
+            y + 7,
+            4,
+            fill=T.PRIMARY if active or partial else "",
+            outline=T.PRIMARY if active or partial else "#606781",
+        )
+        if active:
+            c.create_line(17, y, 20, y + 3, 25, y - 3, width=2, fill="white")
+        elif partial:
+            c.create_line(17, y, 25, y, width=2, fill="white")
+
     def render(self) -> None:
-        self._render_after = None
-        if self._new_rows and self._insert_job is None:
-            self._insert_job = self.after(30, self._insert_tick)
+        self._hover_motion.cancel()
+        self._fading_row = None
+        self._backgrounds.clear()
         c = self.canvas
         c.delete("all")
+        self._layout_columns()
         self._draw_header()
         width = self.total_width
+        height = max(1, c.winfo_height())
+        top = c.canvasy(0)
+        # Scrolling moves the rows under a stationary pointer without a Motion event.
+        if self._hover_y is not None:
+            idx = self._row_at(c.canvasy(self._hover_y)) if 0 <= self._hover_y < height else None
+            self.hover_appid = self.rows[idx].appid if idx is not None else None
         if not self.rows:
+            c.create_text(width / 2, height / 2 - 22, text="\ue721", fill=T.DIM, font=(T.ICON, -26))
             c.create_text(
-                14, 24, text="没有符合条件的游戏", fill=MUTED,
-                font=self.body_font, anchor="nw",
+                width / 2, height / 2 + 16, text="没有符合条件的游戏", fill=MUTED, font=self.body_font
             )
             return
-        height = max(1, self.canvas.winfo_height())
-        top = self.canvas.canvasy(0)
-        bottom = self.canvas.canvasy(height)
-        start = max(0, int(top // ROW_H) - 5)
-        end = min(len(self.rows), int(bottom // ROW_H) + 6)
-        for idx in range(start, end):
+        self.images = []
+        for idx in range(
+            max(0, int(top // ROW_H) - 1), min(len(self.rows), int((top + height) // ROW_H) + 2)
+        ):
             row = self.rows[idx]
             y = idx * ROW_H
-            bg = "#17222e" if idx % 2 else "#1b2836"
-            if row.appid in self.selected:
-                bg = SELECTED
-            elif row.appid == self.hover_appid:
-                bg = HOVER
-            start = self._new_rows.get(row.appid)
-            if start is not None:
-                age = time.monotonic() - start
-                if age < 0.18:
-                    bg = lerp_color(BG, bg, age / 0.18)
-                else:
-                    self._new_rows.pop(row.appid, None)
-            c.create_rectangle(0, y, width, y + ROW_H, fill=PANEL, outline="")
-            _round_rect(c, 3, y + 2, width - 3, y + ROW_H - 2, 8,
-                        fill=bg, outline="#263849")
-            if row.appid in self.selected:
-                c.create_rectangle(4, y + 8, 6, y + ROW_H - 8, fill=ACCENT, outline="")
-
-            # checkbox
-            cx, cy = 12, y + 12
-            c.create_rectangle(cx, cy, cx + 17, cy + 17, outline="#5f7a90", fill="")
-            if row.appid in self.checked:
-                c.create_line(cx + 4, cy + 9, cx + 8, cy + 13, cx + 14, cy + 4,
-                              fill=ACCENT, width=2)
-            if row.installed:
-                c.create_oval(cx + 20, cy + 6, cx + 26, cy + 12,
-                              fill="#8fbf7f", outline="")
-
-            # game name (Chinese on top, original underneath)
-            x1, x2 = self.x_offsets["game"]
-            game_width = x2 - x1 - 16
-            c.create_text(
-                x1 + 8, y + 13,
-                text=self._fit(row.zh or row.orig or "（空）", game_width, self.body_font),
-                fill=FG if row.zh else MUTED, font=self.body_font, anchor="w",
+            mid = y + ROW_H / 2
+            selected = row.appid in self.selected
+            checked = row.appid in self.checked
+            bg = SELECTED if selected else HOVER if row.appid == self.hover_appid or checked else PANEL
+            self._backgrounds[row.appid] = c.create_rectangle(
+                0, y, width, y + ROW_H, fill=bg, outline=""
             )
-            if row.orig and row.zh:
-                c.create_text(
-                    x1 + 8, y + 30,
-                    text=self._fit(row.orig, game_width, self.small_font),
-                    fill=MUTED, font=self.small_font, anchor="w",
-                )
-            # category pills
-            if "categories" in self.x_offsets:
-                x1, x2 = self.x_offsets["categories"]
-                px = x1 + 8
-                max_right = x2 - 10
-                cats = row.categories[:3]
-                if not cats:
-                    self._pill(px, y + 12, "未分类", max_right)
-                else:
-                    for cat in cats:
-                        nx = self._pill(px, y + 12, cat, max_right)
-                        if nx == px:
-                            break
-                        px = nx
-            x1, x2 = self.x_offsets["status"]
-            color = self._status_color(row.status)
-            if row.status in ("可应用", "待翻译"):
-                radius = 3.0 + 0.8 * (1 + math.sin(self._pulse_phase)) / 2
+            if selected:
+                _round_rect(c, 0, y + 9, 3, y + ROW_H - 9, 2, fill=ACCENT, outline="")
+            self._checkbox(c, mid, checked)
+            x, end = self.x_offsets["game"]
+            cover = self.covers.get(row.appid, 74, 36)
+            if cover:
+                self.images.append(cover)
+                c.create_image(x + 4, mid, image=cover, anchor="w")
             else:
-                radius = 3.0
-            c.create_oval(x1 + 13 - radius, y + ROW_H / 2 - radius,
-                          x1 + 13 + radius, y + ROW_H / 2 + radius,
-                          fill=color, outline="")
-            c.create_text(
-                (x1 + x2) / 2 + 4, y + ROW_H / 2,
-                text=self._fit(row.status, x2 - x1 - 20, self.small_font),
-                fill=color, font=self.small_font, anchor="center",
+                _round_rect(c, x + 4, mid - 18, x + 78, mid + 18, 6, fill="#2c3050", outline="")
+                c.create_text(x + 41, mid, text="\ue7fc", fill=ACCENT, font=(T.ICON, -19))
+            x += 90
+            original = (
+                (row.zh if self.profile == "categories" else "")
+                or row.orig
+                or getattr(row.raw, "name", "")
             )
-            c.create_line(0, y + ROW_H, self.total_width, y + ROW_H, fill="#1b2531")
+            c.create_text(
+                x,
+                mid - 10,
+                text=self._fit(original, end - x - 10, self.body_font),
+                fill=FG,
+                font=self.body_font,
+                anchor="w",
+            )
+            sub = f"ID  {row.appid}"
+            if row.local_name and self.profile == "names":
+                sub = f"库名  ·  {row.appid}"
+            if row.installed:
+                c.create_oval(x, mid + 7, x + 6, mid + 13, fill=SUCCESS, outline="")
+                x += 12
+            c.create_text(
+                x,
+                mid + 10,
+                text=self._fit(sub, end - x - 5, self.small_font),
+                fill=T.DIM,
+                font=self.small_font,
+                anchor="w",
+            )
+            if "zh" in self.x_offsets:
+                x, end = self.x_offsets["zh"]
+                title = row.zh or "—"
+                c.create_text(
+                    x + 8,
+                    mid - 10 if row.zh and "source" not in self.x_offsets else mid,
+                    text=self._fit(title, end - x - 18, self.body_font),
+                    fill=FG if row.zh else T.DIM,
+                    anchor="w",
+                    font=self.body_font,
+                )
+                if row.zh and "source" not in self.x_offsets:
+                    c.create_text(
+                        x + 8,
+                        mid + 10,
+                        text=self._fit(row.source, end - x - 18, self.small_font),
+                        fill=MUTED,
+                        anchor="w",
+                        font=self.small_font,
+                    )
+            if "source" in self.x_offsets:
+                x, end = self.x_offsets["source"]
+                label = row.source if row.zh else "—"
+                c.create_text(
+                    x + 8,
+                    mid,
+                    text=self._fit(label, end - x - 14, self.small_font),
+                    fill=MUTED,
+                    anchor="w",
+                    font=self.small_font,
+                )
+            if "categories" in self.x_offsets:
+                x, end = self.x_offsets["categories"]
+                px = x + 8
+                if not row.categories:
+                    c.create_text(px, mid, text="未分类", fill=T.DIM, anchor="w", font=self.small_font)
+                for category in row.categories:
+                    if end - px < 47:
+                        break
+                    px = self._pill(px, mid - PILL_H / 2, category, end - 5)
+            x, end = self.x_offsets["status"]
+            color = self._status_color(row.status)
+            _round_rect(
+                c, x + 6, mid - 12, x + 80, mid + 12, 12, fill=lerp_color(bg, color, 0.115), outline=""
+            )
+            c.create_oval(x + 16, mid - 3, x + 22, mid + 3, fill=color, outline="")
+            c.create_text(
+                x + 29, mid - 1, text=row.status, fill=color, font=self.small_font, anchor="w"
+            )
+            c.create_line(8, y + ROW_H - 1, width - 8, y + ROW_H - 1, fill="#262a3c")
 
-    def _start_pulse(self) -> None:
-        if self._pulse_job is not None:
-            return
-        self._pulse_job = self.after(250, self._pulse_tick)
-
-    def _pulse_tick(self) -> None:
-        self._pulse_job = None
-        try:
-            if self.winfo_ismapped() and (self.canvas.yview()[1] - self.canvas.yview()[0]) < 1.0:
-                self._pulse_phase = (self._pulse_phase + 0.55) % (math.pi * 2)
-                self.render()
-        except Exception:
-            pass
-        if self._pulse_job is None:
-            self._pulse_job = self.after(250, self._pulse_tick)
-
-    def _insert_tick(self) -> None:
-        self._insert_job = None
-        now = time.monotonic()
-        self._new_rows = {k: v for k, v in self._new_rows.items() if now - v < 0.2}
-        self.render()
-
-    def _draw_header(self) -> None:
+    def _draw_header(self):
         h = self.header
         h.delete("all")
-        h.create_rectangle(0, 0, self.total_width, HEADER_H, fill=HEADER, outline="")
-        # select all checkbox
-        h.create_rectangle(12, 11, 29, 28, outline="#5f7a90", fill="")
-        if self.rows and {r.appid for r in self.rows} <= self.checked:
-            h.create_line(16, 20, 20, 24, 26, 15, fill=ACCENT, width=2)
-        for key, title, width, _anchor in self.columns:
-            x1, x2 = self.x_offsets[key]
+        self._checkbox(
+            h, HEADER_H / 2, bool(self.rows) and len(self.rows) == len(self.checked), bool(self.checked)
+        )
+        for key, title, width, anchor in self.columns:
             if key == "check":
                 continue
-            arrow = ""
-            if key == self.sort_key:
-                arrow = " ▼" if self.sort_desc else " ▲"
+            x1, x2 = self.x_offsets[key]
+            arrow = ("  ↓" if self.sort_desc else "  ↑") if self.sort_key == key else ""
             h.create_text(
-                x1 + 8, HEADER_H / 2, text=title + arrow,
-                fill="#c7d5e0", font=self.header_font, anchor="w",
+                x1 + 8,
+                HEADER_H / 2 - 1,
+                text=title + arrow,
+                anchor="w",
+                fill=ACCENT if arrow else MUTED,
+                font=self.header_font,
             )
-        h.create_line(0, HEADER_H - 1, self.total_width, HEADER_H - 1, fill="#2a3b4d")
+        h.create_line(0, HEADER_H - 1, self.total_width, HEADER_H - 1, fill=BORDER)
 
     @staticmethod
     def _status_color(status: str) -> str:
@@ -620,7 +670,7 @@ class TagTable(tk.Frame):
             return
         ids = [r.appid for r in self.rows]
         current = next(iter(self.selected), None)
-        idx = ids.index(current) if current in ids else (0 if delta > 0 else len(ids) - 1)
+        idx = ids.index(current) if current in ids else (-1 if delta > 0 else len(ids))
         idx = max(0, min(len(ids) - 1, idx + delta))
         self.selected = {ids[idx]}
         self._last_selected = ids[idx]
@@ -629,14 +679,22 @@ class TagTable(tk.Frame):
         self._scroll_to(ids[idx])
 
     def _key_home(self) -> None:
+        self._stop_wheel()
         if self.rows:
-            self.selected = {self.rows[0].appid}
-            self._notify(); self.render(); self.canvas.yview_moveto(0)
+            self._last_selected = self.rows[0].appid
+            self.selected = {self._last_selected}
+            self._notify()
+            self.render()
+            self.canvas.yview_moveto(0)
 
     def _key_end(self) -> None:
+        self._stop_wheel()
         if self.rows:
-            self.selected = {self.rows[-1].appid}
-            self._notify(); self.render(); self.canvas.yview_moveto(1.0)
+            self._last_selected = self.rows[-1].appid
+            self.selected = {self._last_selected}
+            self._notify()
+            self.render()
+            self.canvas.yview_moveto(1.0)
 
     def _toggle_current(self) -> None:
         appid = next(iter(self.selected), None)
@@ -649,10 +707,16 @@ class TagTable(tk.Frame):
             self.render()
 
     def _scroll_to(self, appid: int) -> None:
+        self._stop_wheel()
         for idx, row in enumerate(self.rows):
             if row.appid == appid:
                 total = max(1, ROW_H * len(self.rows))
-                self.canvas.yview_moveto(max(0.0, min(1.0, (idx * ROW_H - ROW_H) / total)))
+                top = self.canvas.canvasy(0)
+                height = self.canvas.winfo_height()
+                if idx * ROW_H < top:
+                    self.canvas.yview_moveto(idx * ROW_H / total)
+                elif (idx + 1) * ROW_H > top + height:
+                    self.canvas.yview_moveto(((idx + 1) * ROW_H - height) / total)
                 return
 
     def _on_click(self, event: tk.Event) -> None:
@@ -703,7 +767,7 @@ class TagTable(tk.Frame):
         except ValueError:
             a = idx
         lo, hi = sorted((a, idx))
-        self.selected.update(ids[lo:hi + 1])
+        self.selected.update(ids[lo : hi + 1])
         self._notify()
         self.render()
 
@@ -714,24 +778,48 @@ class TagTable(tk.Frame):
             return
         row = self.rows[idx]
         col = self._col_at(x)
-        if col in ("game", "categories"):
+        if col in ("game", "zh", "categories"):
             if self.on_double:
                 self.on_double(row.appid, col)
 
     def _on_motion(self, event: tk.Event) -> None:
+        self._hover_y = event.y
         _x, y = self._content_pos(event)
         idx = self._row_at(y)
         appid = self.rows[idx].appid if idx is not None else None
-        if appid == self.hover_appid:
-            return
-        self.hover_appid = appid
-        if self._render_after is None:
-            self._render_after = self.after(20, self.render)
+        self._hover_row(appid)
 
     def _on_leave(self, _event: tk.Event) -> None:
-        if self.hover_appid is not None:
-            self.hover_appid = None
-            self.render()
+        self._hover_y = None
+        self._hover_row(None)
+
+    def _hover_row(self, appid):
+        if appid == self.hover_appid:
+            return
+        old, self.hover_appid = self.hover_appid, appid
+        self._hover_motion.cancel()
+        # Limit pointer traffic to the two row fills, even on rapid reversals.
+        c = self.canvas
+        if self._fading_row is not None and self._fading_row != appid:
+            c.itemconfigure(self._backgrounds[self._fading_row], fill=PANEL)
+        self._fading_row = None
+        transitions = []
+        for key, target in ((old, PANEL), (appid, HOVER)):
+            if key not in self._backgrounds or key in self.selected or key in self.checked:
+                continue
+            item = self._backgrounds[key]
+            transitions.append((item, c.itemcget(item, "fill"), target))
+            if key == old:
+                self._fading_row = key
+
+        def paint(t):
+            for item, start, end in transitions:
+                c.itemconfigure(item, fill=lerp_color(start, end, t))
+            if t == 1:
+                self._fading_row = None
+
+        if transitions:
+            self._hover_motion.animate(115, paint)
 
     def _on_right(self, event: tk.Event) -> None:
         x, y = self._content_pos(event)
@@ -741,12 +829,13 @@ class TagTable(tk.Frame):
         row = self.rows[idx]
         if row.appid not in self.selected:
             self.selected = {row.appid}
+            self._notify()
             self.render()
         self.on_context(event, row.appid)
 
     def _on_header_click(self, event: tk.Event) -> None:
         x = self.header.canvasx(event.x)
-        if x < 38:
+        if x < 44:
             self.select_all_checked()
             return
         col = self._col_at(x)
@@ -758,44 +847,42 @@ class TagTable(tk.Frame):
                 self.sort_desc = True
             self.on_sort(col)
 
+    def _stop_wheel(self):
+        self._wheel.cancel()
+        self._wheel_target = None
+
     def _on_wheel(self, event: tk.Event) -> None:
-        direction = -1 if event.delta > 0 else 1
-        if event.state & 0x0001:
-            current = self.canvas.xview()[0]
-            span = max(1, self.total_width)
-            target = max(0.0, min(1.0, current + direction * 60 / span))
-            self._animate_view("x", target)
-        else:
-            current = self.canvas.yview()[0]
-            span = max(1, ROW_H * len(self.rows))
-            target = max(0.0, min(1.0, current + direction * ROW_H / span))
-            self._animate_view("y", target)
+        if event.widget is self.canvas:
+            self._hover_y = event.y
+        horizontal = bool(event.state & 0x0001)
+        view = self.canvas.xview if horizontal else self.canvas.yview
+        move = self.canvas.xview_moveto if horizontal else self.canvas.yview_moveto
+        span = self.total_width if horizontal else ROW_H * len(self.rows)
+        start, end = view()
+        origin = start
+        if self._wheel_target and self._wheel_target[0] == horizontal:
+            origin = self._wheel_target[1]
+        step = (60 if horizontal else ROW_H) / max(1, span)
+        target = max(0.0, min(1 - (end - start), origin + (-step if event.delta > 0 else step)))
+        self._stop_wheel()
+        if start == target:
+            return
+        self._wheel_target = (horizontal, target)
 
-    def _animate_view(self, axis: str, target: float) -> None:
-        if self._wheel_job:
-            try:
-                self.after_cancel(self._wheel_job)
-            except Exception:
-                pass
-        view = self.canvas.xview if axis == "x" else self.canvas.yview
-        move = self.canvas.xview_moveto if axis == "x" else self.canvas.yview_moveto
-        start = view()[0]
-        steps = 6
+        def finish():
+            self._wheel_target = None
 
-        def step(i=0):
-            raw = min(1.0, i / steps)
-            eased = 1 - (1 - raw) ** 3
-            move(start + (target - start) * eased)
-            if i < steps:
-                self._wheel_job = self.after(15, step, i + 1)
-            else:
-                self._wheel_job = None
-
-        step()
+        self._wheel.animate(95, lambda t: move(lerp(start, target, t)), finish, spatial=True)
 
     def _on_yscroll(self, first: str, last: str) -> None:
         self.vsb.set(first, last)
         self._schedule_render()
+
+    def destroy(self):
+        if self._scroll_render is not None:
+            self.after_cancel(self._scroll_render)
+            self._scroll_render = None
+        super().destroy()
 
     def _schedule_render(self) -> None:
         if self._scroll_render is None:
@@ -806,9 +893,11 @@ class TagTable(tk.Frame):
         self.render()
 
     def _yview(self, *args: Any) -> None:
+        self._stop_wheel()
         self.canvas.yview(*args)
 
     def _xview(self, *args: Any) -> None:
+        self._stop_wheel()
         self.canvas.xview(*args)
 
     def _body_xscroll(self, first: str, last: str) -> None:

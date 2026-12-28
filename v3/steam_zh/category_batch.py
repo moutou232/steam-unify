@@ -94,12 +94,32 @@ def plan_batch(
     return BatchPreview(plans, target_cats, mode)
 
 
-def apply_batch(state: Any, preview: BatchPreview) -> dict[int, list[str]]:
+_CATEGORY_FIELDS = (
+    "categories",
+    "primary_category",
+    "category",
+    "category_source",
+    "category_locked",
+    "category_scores",
+    "category_reasons",
+)
+
+
+class BatchSnapshot(dict[int, list[str]]):
+    """Keep the list mapping for callers and restore metadata on undo."""
+
+    def __init__(self):
+        super().__init__()
+        self.previous: dict[int, dict] = {}
+
+
+def apply_batch(state: Any, preview: BatchPreview) -> BatchSnapshot:
     """Persist plans and return a one-step undo snapshot."""
-    snapshot: dict[int, list[str]] = {}
-    for plan in preview.plans:
+    snapshot = BatchSnapshot()
+    for plan in preview.changed:
         snapshot[plan.appid] = list(plan.old)
         rec = state.get_app(plan.appid)
+        snapshot.previous[plan.appid] = {k: rec[k] for k in _CATEGORY_FIELDS if k in rec}
         category_state.set_categories(
             rec,
             plan.new,
@@ -113,5 +133,10 @@ def apply_batch(state: Any, preview: BatchPreview) -> dict[int, list[str]]:
 def undo_batch(state: Any, snapshot: dict[int, list[str]]) -> None:
     for appid, cats in snapshot.items():
         rec = state.get_app(int(appid))
-        category_state.set_categories(rec, cats, source="manual", locked=True)
+        if isinstance(snapshot, BatchSnapshot) and appid in snapshot.previous:
+            for key in _CATEGORY_FIELDS:
+                rec.pop(key, None)
+            rec.update(snapshot.previous[appid])
+        else:
+            category_state.set_categories(rec, cats, source="manual", locked=True)
     state.save()

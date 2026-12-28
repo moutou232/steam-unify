@@ -34,7 +34,11 @@ def temp_env(base: Path) -> steamenv.SteamEnv:
 
 def copy_cache(src: steamenv.SteamEnv, env: steamenv.SteamEnv) -> Path:
     target = env.shard_dir
-    shutil.copytree(src.shard_dir, target)
+    # Steam replaces temporary files while running. Snapshot only the shards
+    # consumed by ShardSet and by the application's backup routine.
+    target.mkdir()
+    for path in src.shard_dir.glob("appinfo_*.vdf"):
+        shutil.copy2(path, target / path.name)
     # The live cache may contain read-only files from the lock feature; the
     # temp copy must stay writable so the tests can tamper with it.
     for path in target.glob("appinfo_*.vdf"):

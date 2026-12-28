@@ -407,7 +407,7 @@ def prepare_undo(
 
     # Untracked Chinese names in appinfo: these caused the "partial restore".
     for appid, current in live.items():
-        if appid in state.apps:
+        if str(appid) in state.apps:
             continue
         if _has_cjk(current):
             candidates.add(appid)
@@ -435,28 +435,18 @@ def prepare_undo(
             continue
         _set_verified(rec, item.name)
         if item.name.strip() == current:
-            rec["zh_name"] = current
             result.natural_skipped += 1
             changed = True
             continue
-        rec["zh_name"] = current
-        rec["source"] = "original"
-        rec["locked"] = True
-        rec["applied"] = False
+        # Preparing a preview must not discard a pending translation on cancel.
+        if not existed:
+            rec.update(zh_name=current, source="original", locked=True, applied=False)
         rec["cache_entry"] = was_cache_entry
         if rec["cache_entry"]:
             result.untracked_restorable += 1
         else:
             result.tracked_restorable += 1
         changed = True
-    if changed:
-        _backup_state("state.pre-undo-prepare.bak")
-        state.save()
-    result.pending = {
-        appid for appid in candidates
-        if not _verified(state.get_app(appid))
-    }
-    return result
     if changed:
         _backup_state("state.pre-undo-prepare.bak")
         state.save()

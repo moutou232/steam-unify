@@ -10,7 +10,8 @@ We keep insertion order (normal dicts do) and return nested dicts.
 
 from __future__ import annotations
 
-import re
+import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -43,11 +44,11 @@ def _unquote(s: str) -> str:
     return "".join(out)
 
 
-def parse(text: str) -> dict[str, Any]:
+def parse(text: str, *, name_spans: list[tuple[int, int]] | None = None) -> dict[str, Any]:
     root: dict[str, Any] = {}
     stack: list[dict[str, Any]] = [root]
     pending_key: str | None = None
-    i = 0
+    i = int(text.startswith("\ufeff"))
     n = len(text)
     while i < n:
         c = text[i]
@@ -74,9 +75,9 @@ def parse(text: str) -> dict[str, Any]:
             pending_key = None
             i += 1
             continue
+        token_start = i
         if c == '"':
             i += 1
-            start = i
             buf: list[str] = []
             while i < n:
                 ch = text[i]
@@ -104,6 +105,10 @@ def parse(text: str) -> dict[str, Any]:
         if pending_key is None:
             pending_key = token
         else:
+            if (name_spans is not None and len(stack) == 2
+                    and pending_key.casefold() == "name"
+                    and stack[-1] is get_ci(root, "AppState")):
+                name_spans.append((token_start, i))
             stack[-1][pending_key] = token
             pending_key = None
     if len(stack) != 1:
@@ -154,18 +159,33 @@ def dump(root: dict[str, Any], indent: str = "\t") -> str:
 
 
 def appmanifest_name(raw_text: str) -> str:
-    """Return the top-level AppState.name without touching other fields."""
-    import re
-    m = re.search(r'"name"\s+"((?:\\.|[^"])*)"', raw_text)
-    return m.group(1).replace('\\"', '"').replace('\\\\', '\\') if m else ""
+    state = get_ci(parse(raw_text), "AppState", {})
+    return get_ci(state, "name", "") if isinstance(state, dict) else ""
 
 
 def replace_appmanifest_name(raw_text: str, new_name: str) -> str:
-    """Replace only the top-level AppState.name line, preserving formatting."""
-    esc = new_name.replace("\\", "\\\\").replace('"', '\\"')
-    pattern = re.compile(r'^(\s*"name"\s*)"(?:[^"\\]|\\.)*"', re.MULTILINE)
-    replacement = r'\1"' + esc + '"'
-    new, count = pattern.subn(replacement, raw_text, count=1)
-    if count != 1:
-        raise VDFTextError("AppState has no top-level name field")
-    return new
+    """Only replace the value token of AppState.name, including its quotes."""
+    if any(c in new_name for c in "\r\n\x00"):
+        raise VDFTextError("游戏名称中不能包含换行或空字符")
+    spans: list[tuple[int, int]] = []
+    parse(raw_text, name_spans=spans)
+    if len(spans) != 1:
+        raise VDFTextError("无法唯一定位 AppState.name")
+    start, end = spans[0]
+    escaped = new_name.replace("\\", "\\\\").replace('"', '\\"')
+    return raw_text[:start] + '"' + escaped + '"' + raw_text[end:]
+
+
+def update_appmanifest(path: Path, name: str) -> bool:
+    raw = path.read_bytes().decode("utf-8")
+    new = replace_appmanifest_name(raw, name)
+    if new == raw:
+        return False
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        tmp = Path(f.name)
+    try:
+        tmp.write_bytes(new.encode("utf-8"))
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return True

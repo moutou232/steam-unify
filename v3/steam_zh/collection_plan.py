@@ -16,7 +16,7 @@ from typing import Any, Callable, Iterable
 from . import apply, collections, paths, steamenv
 
 PLAN_FORMAT = "steam-unify-collection-plan"
-PLAN_VERSION = 1
+PLAN_VERSION = 2
 MAX_ZIP_BYTES = 50 * 1024 * 1024
 MAX_ZIP_FILES = 100
 
@@ -28,7 +28,9 @@ class PlanError(Exception):
 def normalize_name(value: str) -> str:
     text = str(value or "").casefold().strip()
     text = text.replace("™", "").replace("®", "").replace("©", "")
-    text = re.sub(r"\b(deluxe|definitive|ultimate|complete|premium|enhanced)\s+edition\b", "", text, flags=re.I)
+    text = re.sub(
+        r"\b(deluxe|definitive|ultimate|complete|premium|enhanced)\s+edition\b", "", text, flags=re.I
+    )
     text = re.sub(r"[：:—–\-_/\\]+", " ", text)
     text = re.sub(r"[^\w\u3400-\u9fff]+", " ", text)
     return re.sub(r"\s+", " ", text).strip()
@@ -65,6 +67,9 @@ class Plan:
     collections: list[PlanCollection]
     created: int = 0
     author: str = ""
+    preset: dict | None = None
+    supplemented: set[int] = field(default_factory=set, compare=False, repr=False)
+    inferred: set[int] = field(default_factory=set, compare=False, repr=False)
 
 
 @dataclass
@@ -102,7 +107,7 @@ def read_live_collections(ctx) -> list[PlanCollection]:
     for key, rec in _pairs(namespace):
         if not key.startswith(collections.COLLECTION_PREFIX) or rec.get("is_deleted"):
             continue
-        cid = key[len(collections.COLLECTION_PREFIX):]
+        cid = key[len(collections.COLLECTION_PREFIX) :]
         if cid in collections.SYSTEM_IDS:
             continue
         try:
@@ -116,10 +121,12 @@ def read_live_collections(ctx) -> list[PlanCollection]:
             continue
         added = _appids(value.get("added"))
         removed = _appids(value.get("removed"))
-        grouped.setdefault(name.casefold(), []).append({
-            "name": name,
-            "appids": added - removed,
-        })
+        grouped.setdefault(name.casefold(), []).append(
+            {
+                "name": name,
+                "appids": added - removed,
+            }
+        )
     out: list[PlanCollection] = []
     for items in grouped.values():
         name = str(items[0]["name"])
@@ -131,7 +138,12 @@ def read_live_collections(ctx) -> list[PlanCollection]:
 
 def _pairs(namespace: list) -> Iterable[tuple[str, dict]]:
     for item in namespace:
-        if isinstance(item, list) and len(item) == 2 and isinstance(item[0], str) and isinstance(item[1], dict):
+        if (
+            isinstance(item, list)
+            and len(item) == 2
+            and isinstance(item[0], str)
+            and isinstance(item[1], dict)
+        ):
             yield item[0], item[1]
 
 
@@ -158,7 +170,8 @@ def _game_names(ctx, appid: int) -> list[str]:
     for value in (
         getattr(game, "name", "") if game else "",
         getattr(game, "official_zh", "") if game else "",
-        rec.get("orig_name"), rec.get("zh_name"),
+        rec.get("orig_name"),
+        rec.get("zh_name"),
     ):
         text = str(value or "").strip()
         if text and text not in names:
@@ -178,6 +191,8 @@ def build_plan(ctx, selected_names: list[str] | None = None, plan_name: str = "�
 
 
 def plan_payload(plan: Plan) -> dict[str, Any]:
+    if plan.preset is not None:
+        return {"schema": 2, "preset": plan.preset}
     return {
         "schema": 1,
         "name": plan.name,
@@ -189,7 +204,7 @@ def plan_payload(plan: Plan) -> dict[str, Any]:
 def _zip_manifest(data: bytes, plan: Plan) -> dict[str, Any]:
     return {
         "format": PLAN_FORMAT,
-        "format_version": PLAN_VERSION,
+        "format_version": PLAN_VERSION if plan.preset is not None else 1,
         "created": int(plan.created or time.time()),
         "plan_name": plan.name,
         "author": plan.author,
@@ -210,7 +225,12 @@ def export_plan(plan: Plan, path: Path) -> Path:
         with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zf:
             zf.writestr("plan/manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
             zf.writestr("plan/collections.json", data)
-            zf.writestr("plan/README.txt", "Steam 统译 v3 分类方案\n只包含静态收藏集，不包含账号或缓存文件。\n")
+            note = (
+                "Steam 统译 v3.4+ 通用方案。导入时按接收者的游戏库生成，不包含导出者的库存。"
+                if plan.preset is not None
+                else "Steam 统译 v3 个人清单。包含游戏编号、名称和静态收藏集。"
+            )
+            zf.writestr("plan/README.txt", note + "\n")
         shutil.copy2(tmp, path)
     return path
 
@@ -229,9 +249,10 @@ def read_plan(path: Path) -> Plan:
                 if ".." in Path(n).parts or n.startswith("/"):
                     raise PlanError("方案文件路径不安全")
             manifest = json.loads(zf.read("plan/manifest.json").decode("utf-8"))
-            if manifest.get("format") != PLAN_FORMAT:
+            if not isinstance(manifest, dict) or manifest.get("format") != PLAN_FORMAT:
                 raise PlanError("不是 Steam 统译分类方案")
-            if int(manifest.get("format_version", 0)) > PLAN_VERSION:
+            version = manifest.get("format_version", 0)
+            if version not in (1, PLAN_VERSION):
                 raise PlanError("方案版本过高，请升级程序")
             raw = zf.read("plan/collections.json")
     except (OSError, KeyError, json.JSONDecodeError, zipfile.BadZipFile) as exc:
@@ -242,6 +263,19 @@ def read_plan(path: Path) -> Plan:
         payload = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise PlanError("方案内容损坏") from exc
+    if not isinstance(payload, dict):
+        raise PlanError("方案内容损坏")
+    if version == PLAN_VERSION:
+        from . import presets
+
+        options = payload.get("preset")
+        if (
+            payload.get("schema") != 2
+            or not isinstance(options, dict)
+            or set(options) != {"key", "compact", "include_missing"}
+        ):
+            raise PlanError("通用方案格式不正确")
+        return presets.universal(**options)
     collections_out: list[PlanCollection] = []
     for item in payload.get("collections", []):
         if not isinstance(item, dict):
@@ -261,13 +295,20 @@ def read_plan(path: Path) -> Plan:
                     names = [str(x).strip() for x in g.get("names", []) if str(x).strip()]
                     games.append(PlanGame(appid, names))
         collections_out.append(PlanCollection(name, appids, games, str(item.get("note") or "")))
-    return Plan(str(payload.get("name") or path.stem), collections_out,
-                int(payload.get("created") or manifest.get("created") or 0),
-                str(manifest.get("author") or ""))
+    return Plan(
+        str(payload.get("name") or path.stem),
+        collections_out,
+        int(payload.get("created") or manifest.get("created") or 0),
+        str(manifest.get("author") or ""),
+    )
 
 
 def match_plan(ctx, plan: Plan) -> Preview:
-    local = {g.appid: g for g in ctx.games}
+    if plan.preset is not None:
+        from . import presets
+
+        plan = presets.build(ctx, **plan.preset)
+    local = {g.appid: g for g in ctx.games if not ctx.state.is_skipped(g.appid)}
     namespace = collections.load_json_array(ctx.env.namespace_file)
     dynamic_names: set[str] = set()
     for key, rec in _pairs(namespace):
@@ -280,10 +321,14 @@ def match_plan(ctx, plan: Plan) -> Preview:
         if "filterSpec" in value:
             dynamic_names.add(normalize_name(str(value.get("name") or "")))
     name_index: dict[str, set[int]] = {}
-    for g in ctx.games:
+    for g in local.values():
         rec = ctx.state.get_app(g.appid)
-        for value in (getattr(g, "name", ""), getattr(g, "official_zh", ""),
-                      rec.get("orig_name"), rec.get("zh_name")):
+        for value in (
+            getattr(g, "name", ""),
+            getattr(g, "official_zh", ""),
+            rec.get("orig_name"),
+            rec.get("zh_name"),
+        ):
             key = normalize_name(str(value or ""))
             if key:
                 name_index.setdefault(key, set()).add(g.appid)
@@ -293,6 +338,9 @@ def match_plan(ctx, plan: Plan) -> Preview:
         ids: set[int] = set()
         unmatched: list[PlanGame] = []
         for pg in pc.games or [PlanGame(a) for a in pc.appids]:
+            if ctx.state.is_skipped(pg.appid):
+                unmatched.append(pg)
+                continue
             if pg.appid in local:
                 ids.add(pg.appid)
                 continue
@@ -305,6 +353,7 @@ def match_plan(ctx, plan: Plan) -> Preview:
                 # Last-resort unique fuzzy match.  Never guess when two local
                 # games are equally close.
                 import difflib
+
                 best_score = 0.0
                 best_ids: set[int] = set()
                 for name in pg.names:
@@ -324,27 +373,37 @@ def match_plan(ctx, plan: Plan) -> Preview:
                     unmatched.append(pg)
         key = normalize_name(pc.name)
         existing = key in live_names
-        matched.append(MatchedCollection(pc, sorted(ids), unmatched,
-                                          existing=existing,
-                                          dynamic=key in dynamic_names))
+        matched.append(
+            MatchedCollection(
+                pc, sorted(ids), unmatched, existing=existing, dynamic=key in dynamic_names
+            )
+        )
     return Preview(plan, matched, local_only=len(local))
 
 
 def _backup(ctx, label: str) -> Path:
-    root = apply.BACKUP_ROOT / ("collections-" + time.strftime("%Y%m%d-%H%M%S"))
-    root.mkdir(parents=True, exist_ok=True)
-    for src, name in ((ctx.env.namespace_file, "cloud-storage-namespace-1.json"),
-                      (ctx.env.namespaces_file, "cloud-storage-namespaces.json"),
-                      (paths.data_dir() / "state.json", "state.json")):
+    root = steamenv.backup_dir(apply.BACKUP_ROOT, prefix="collections-")
+    for src, name in (
+        (ctx.env.namespace_file, "cloud-storage-namespace-1.json"),
+        (ctx.env.namespaces_file, "cloud-storage-namespaces.json"),
+        (paths.data_dir() / "state.json", "state.json"),
+    ):
         if src.is_file():
             shutil.copy2(src, root / name)
-    (root / "manifest.json").write_text(json.dumps({
-        "format": PLAN_FORMAT + "-backup",
-        "format_version": 1,
-        "created": int(time.time()),
-        "account": ctx.env.account,
-        "label": label,
-    }, ensure_ascii=False, indent=2), encoding="utf-8")
+    (root / "manifest.json").write_text(
+        json.dumps(
+            {
+                "format": PLAN_FORMAT + "-backup",
+                "format_version": 1,
+                "created": int(time.time()),
+                "account": ctx.env.account,
+                "label": label,
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
     return root
 
 
@@ -355,7 +414,7 @@ def apply_preview(
     log: Callable[[str], None] | None = None,
     progress: Callable[[str], None] | None = None,
     restart: bool = True,
-) -> dict[str, int]:
+) -> dict[str, int | str]:
     backup = _backup(ctx, preview.plan.name)
     if log:
         log(f"已备份收藏集到 {backup}")
@@ -370,8 +429,14 @@ def apply_preview(
         version = collections.max_version(namespace)
         now = int(time.time())
         by_name = collections.scan_user_collections(namespace)
-        by_key = {item[0]: item[1] for item in namespace
-                  if isinstance(item, list) and len(item) == 2 and isinstance(item[0], str) and isinstance(item[1], dict)}
+        by_key = {
+            item[0]: item[1]
+            for item in namespace
+            if isinstance(item, list)
+            and len(item) == 2
+            and isinstance(item[0], str)
+            and isinstance(item[1], dict)
+        }
         changed = created = 0
         for item in preview.collections:
             if item.action == "skip" or item.dynamic or not item.appids:
@@ -383,12 +448,19 @@ def apply_preview(
                 key = collections.COLLECTION_PREFIX + cid
                 version += 1
                 value = {"id": cid, "name": item.plan.name, "added": target, "removed": []}
-                namespace.append([key, {
-                    "key": key, "timestamp": now,
-                    "value": json.dumps(value, ensure_ascii=False, separators=(",", ":")),
-                    "version": str(version), "conflictResolutionMethod": "custom",
-                    "strMethodId": "union-collections",
-                }])
+                namespace.append(
+                    [
+                        key,
+                        {
+                            "key": key,
+                            "timestamp": now,
+                            "value": json.dumps(value, ensure_ascii=False, separators=(",", ":")),
+                            "version": str(version),
+                            "conflictResolutionMethod": "custom",
+                            "strMethodId": "union-collections",
+                        },
+                    ]
+                )
                 created += 1
                 continue
             for one in existing:
@@ -397,9 +469,11 @@ def apply_preview(
                     value = json.loads(rec.get("value") or "{}")
                 except (TypeError, json.JSONDecodeError):
                     value = {}
-                current = _appids(value.get("added"))
+                current = _appids(value.get("added")) - _appids(value.get("removed"))
                 new_ids = target if item.action == "replace" else sorted(current | set(target))
-                value.update({"name": item.plan.name, "id": one["cid"], "added": new_ids, "removed": []})
+                value.update(
+                    {"name": item.plan.name, "id": one["cid"], "added": new_ids, "removed": []}
+                )
                 rec["value"] = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
                 rec["timestamp"] = now
                 version += 1
@@ -409,7 +483,7 @@ def apply_preview(
         collections.update_namespaces_version(ctx.env.namespaces_file, 1, version)
         if restart and not steamenv.steam_running():
             steamenv.start_steam(ctx.env)
-        return {"changed": changed, "created": created, "backup": len(str(backup))}
+        return {"changed": changed, "created": created, "backup": str(backup)}
     except Exception:
         try:
             for f in backup.iterdir():

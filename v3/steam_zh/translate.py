@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import gzip
+import zlib
 import html
 import json
 import re
+import ssl
+from functools import lru_cache
 import time
 import urllib.error
 import urllib.parse
@@ -13,16 +17,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from .metadata import GameInfo, DATA_DIR
-from .state import State, now_ts
+from .metadata import GameInfo
+from . import paths
+from .state import State, now_ts, stage_name
 
 USER_AGENT = (
     "SteamZhName/1.0 (+https://github.com/local; game library name translator)"
 )
+JAPANESE_FORMS = re.compile(r"[\u3040-\u30ff\uac00-\ud7af\uff61-\uff9f焼獣霊戦録覚発撃悪剣図楽弾広鉄対桜仮絵黒竜売総雑駅険伝読続薬関実満仏団応]")
 CJK_RE = re.compile(r"[\u3400-\u9fff]")
-NAME_STRIP_RE = re.compile(
-    r"^[\s\"'“”‘’《》〈〉「」『』\[\]()（）]+|[\s\"'“”‘’《》〈〉「」『』\[\]（）]+$"
-)
 
 
 @dataclass
@@ -32,11 +35,12 @@ class Translation:
     detail: str = ""
 
 
-def load_dictionary() -> dict[str, str]:
-    path = DATA_DIR / "official_names.json"
+def _read_names(path: Path) -> dict[str, str]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
         return {}
     out: dict[str, str] = {}
     for k, v in data.items():
@@ -45,11 +49,93 @@ def load_dictionary() -> dict[str, str]:
     return out
 
 
+# Large release data is read-only. Keep it out of the editable user file
+# so old snapshots cannot shadow corrections shipped by a later version.
+SOURCES = {
+    "store": "Steam 商店",
+    "client": "Steam 本地化",
+    "description": "商店简介",
+    "wiki": "维基数据",
+    "catalog": "原版标题",
+    "reviewed": "常用译名",
+}
+
+
+@lru_cache(maxsize=2)
+def _expanded(base: Path) -> tuple[dict[str, str], dict[str, str]]:
+    try:
+        with gzip.open(base / "offline_names.json.gz", "rt", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, EOFError, ValueError, zlib.error):
+        return {}, {}
+    names, sources = {}, {}
+    if isinstance(data, dict):
+        for source, entries in data.items():
+            if source not in SOURCES or not isinstance(entries, dict):
+                continue
+            for key, name in entries.items():
+                if key.isdecimal() and isinstance(name, str) and CJK_RE.search(name):
+                    names[key] = name
+                    sources[key] = source
+    return names, sources
+
+
+def dictionary_source(appid: int, name: str) -> str:
+    names, sources = _expanded(paths.resource_data_dir())
+    key = str(appid)
+    return sources.get(key, "") if names.get(key) == name else ""
+
+
+@lru_cache(maxsize=2)
+def _hints(base: Path) -> dict[str, list[str]]:
+    try:
+        with gzip.open(base / "title_hints.json.gz", "rt", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, EOFError, ValueError, zlib.error):
+        return {}
+    hints = data.get("hints") if isinstance(data, dict) else None
+    if not isinstance(hints, dict):
+        return {}
+    return {k: v for k, v in hints.items() if isinstance(v, list) and len(v) == 2
+            and all(isinstance(t, str) and t.strip() for t in v)}
+
+
+def title_hint(game: GameInfo) -> str:
+    pair = _hints(paths.resource_data_dir()).get(str(game.appid))
+    if not pair or pair[0].strip().casefold() != game.name.strip().casefold():
+        return ""
+    return pair[1]
+
+
+def bundled_count() -> int:
+    base = paths.resource_data_dir()
+    names, _ = _expanded(base)
+    return len(names.keys() | _read_names(base / "official_names.json").keys())
+
+
+def load_dictionary() -> dict[str, str]:
+    # Older portable releases bootstrap a copy of the bundled dictionary.
+    # Merge new entries and replace only exact, unchanged legacy defaults.
+    base = paths.resource_data_dir()
+    names = _expanded(base)[0].copy()
+    names.update(_read_names(base / "official_names.json"))
+    custom = paths.data_dir() / "official_names.json"
+    if custom.is_file():
+        previous = _read_names(base / "previous_names.json")
+        for key, value in _read_names(custom).items():
+            if key not in names or value != previous.get(key):
+                names[key] = value
+    return names
+
+
 def clean_text(text: str) -> str:
     text = html.unescape(str(text or "")).strip()
     text = text.replace("\u200b", "").replace("\ufeff", "")
     text = re.sub(r"^\s*\(\s*\d+\s*\)\s*", "", text)
-    text = NAME_STRIP_RE.sub("", text)
+    for left, right in (("《", "》"), ("「", "」"), ("『", "』"), ("“", "”"), ('"', '"')):
+        if text.startswith(left) and text.endswith(right):
+            text = text[1:-1].strip()
+            break
     text = re.sub(r"\s+", " ", text).strip()
     return text
 
@@ -58,12 +144,17 @@ def _has_cjk(text: str) -> bool:
     return bool(CJK_RE.search(text or ""))
 
 
+@lru_cache(maxsize=1)
+def _ssl_context():
+    return ssl.create_default_context()
+
+
 def _opener(proxy: str | None):
     if proxy:
         handler = urllib.request.ProxyHandler({"http": proxy, "https": proxy})
     else:
         handler = urllib.request.ProxyHandler({})
-    return urllib.request.build_opener(handler)
+    return urllib.request.build_opener(handler, urllib.request.HTTPSHandler(context=_ssl_context()))
 
 
 def http_json(url: str, proxy: str | None = None, timeout: float = 10.0) -> Any:
@@ -77,7 +168,7 @@ def http_json(url: str, proxy: str | None = None, timeout: float = 10.0) -> Any:
     )
     opener = _opener(proxy)
     with opener.open(req, timeout=timeout) as resp:
-        raw = resp.read()
+        raw = resp.read(2_000_000)
     for enc in ("utf-8-sig", "utf-8"):
         try:
             text = raw.decode(enc)
@@ -89,81 +180,32 @@ def http_json(url: str, proxy: str | None = None, timeout: float = 10.0) -> Any:
     return json.loads(text)
 
 
+def _legacy_lookup(game: GameInfo, source: str, proxy: str | None) -> str | None:
+    from .providers import PROVIDER_FUNCS
+    try:
+        result = PROVIDER_FUNCS[source](game, proxy, 5.0)
+        return (result.get("candidate") or {}).get("name")
+    except (OSError, ValueError, AttributeError, TypeError):
+        return None
+
+
 def mymemory(name: str, proxy: str | None = None) -> str | None:
-    query = urllib.parse.quote(name)
-    url = (
-        "https://api.mymemory.translated.net/get"
-        f"?q={query}&langpair=en|zh-CN"
-    )
-    try:
-        data = http_json(url, proxy, timeout=12)
-    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError):
-        return None
-    text = ""
-    try:
-        text = data.get("responseData", {}).get("translatedText", "")
-    except AttributeError:
-        return None
-    cleaned = clean_text(text)
-    if not cleaned or "MYMEMORY WARNING" in cleaned.upper():
-        return None
-    if not _has_cjk(cleaned):
-        return None
-    if cleaned.lower() == name.lower():
-        return None
-    return cleaned
+    return _legacy_lookup(GameInfo(0, name, "Game"), "mymemory", proxy)
 
 
 def steam_store(appid: int, proxy: str | None = None) -> str | None:
-    url = (
-        "https://store.steampowered.com/api/appdetails"
-        f"?appids={appid}&cc=cn&l=schinese"
-    )
-    try:
-        data = http_json(url, proxy, timeout=8)
-    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError):
-        return None
-    item = data.get(str(appid)) if isinstance(data, dict) else None
-    if not isinstance(item, dict) or not item.get("success"):
-        return None
-    name = item.get("data", {}).get("name")
-    if isinstance(name, str) and name.strip():
-        return clean_text(name)
-    return None
+    return _legacy_lookup(GameInfo(appid, "", "Game"), "steam_store", proxy)
 
 
 def steam_china(appid: int, proxy: str | None = None) -> str | None:
-    url = (
-        "https://store.steamchina.com/api/appdetails"
-        f"?appids={appid}&cc=cn&l=schinese"
-    )
-    try:
-        data = http_json(url, proxy, timeout=8)
-    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError):
-        return None
-    item = data.get(str(appid)) if isinstance(data, dict) else None
-    if not isinstance(item, dict) or not item.get("success"):
-        return None
-    name = item.get("data", {}).get("name")
-    if isinstance(name, str) and name.strip():
-        return clean_text(name)
-    return None
+    return _legacy_lookup(GameInfo(appid, "", "Game"), "steam_china", proxy)
 
 
 def probe(proxy: str | None = None) -> dict[str, bool]:
-    """Quickly probe which online sources are reachable."""
-    result = {"steam": False, "mymemory": False}
-    try:
-        if steam_store(413150, proxy):
-            result["steam"] = True
-    except Exception:
-        pass
-    try:
-        if mymemory("Stardew Valley", proxy):
-            result["mymemory"] = True
-    except Exception:
-        pass
-    return result
+    from .providers import probe_sources
+    results = {s: item["status"] == "ok" for s, item in probe_sources(proxy).items()}
+    results["steam"] = results["steam_store"]
+    return results
 
 
 def translate_one(
@@ -190,7 +232,7 @@ def translate_one(
         return None
 
     # A name that is already Chinese needs no translation.
-    if game.has_cjk:
+    if game.has_cjk and not JAPANESE_FORMS.search(game.name):
         return Translation(game.name, "already", "原名已是中文")
 
     # 1) official localized name from appinfo
@@ -245,7 +287,7 @@ def translate_games(
             continue
         tr = translate_one(game, state, dictionary, use_network, proxy)
         if tr:
-            rec["zh_name"] = tr.name
+            stage_name(rec, tr.name)
             rec["source"] = tr.source
             rec["detail"] = tr.detail
             rec["error"] = ""

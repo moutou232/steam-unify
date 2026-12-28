@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import sys
 import time
 import tkinter as tk
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Callable
 
 
@@ -16,8 +17,8 @@ def set_motion_mode(mode: str) -> None:
     MOTION_MODE = mode if mode in ("full", "reduced", "off") else "full"
 
 
-def duration(ms: int) -> int:
-    if MOTION_MODE == "off":
+def duration(ms: int, *, spatial: bool = False) -> int:
+    if MOTION_MODE == "off" or (spatial and MOTION_MODE == "reduced"):
         return 0
     if MOTION_MODE == "reduced":
         return min(90, max(0, int(ms)))
@@ -69,30 +70,41 @@ class _Tween:
     update: Callable[[float], None]
     done: Callable[[], None] | None
     started: float
+    spatial: bool
     cancelled: bool = False
 
 
 class MotionClock:
-    """One 60fps clock for every animation in a window."""
+    """One pending Tk callback per application, only while work is active."""
 
     def __init__(self, root: tk.Misc):
         self.root = root
         self._tweens: list[_Tween] = []
         self._tick_id: str | None = None
-        self._last = time.perf_counter()
+        self._running = False
+        self._stopped = False
+
+    @classmethod
+    def shared(cls, widget: tk.Misc) -> MotionClock:
+        root = widget._root()
+        clock = getattr(root, "_motion_clock", None)
+        if clock is None:
+            clock = root._motion_clock = cls(root)
+            root.bind("<Destroy>", lambda e: clock.stop() if e.widget is root else None, add="+")
+        return clock
 
     def animate(self, ms: int, update: Callable[[float], None],
-                done: Callable[[], None] | None = None,
-                delay: int = 0) -> _Tween:
-        tween = _Tween(
-            duration=max(1, duration(ms)) / 1000.0,
-            delay=max(0, delay) / 1000.0,
-            update=update,
-            done=done,
-            started=time.perf_counter(),
-        )
-        # A newer animation on the same visual target replaces older work.
-        self._tweens = [t for t in self._tweens if not t.cancelled]
+                done: Callable[[], None] | None = None, delay: int = 0,
+                *, spatial: bool = False) -> _Tween | None:
+        if self._stopped:
+            return None
+        seconds = duration(ms, spatial=spatial) / 1000
+        if not seconds:
+            update(1.0)
+            if done:
+                done()
+            return None
+        tween = _Tween(seconds, duration(delay) / 1000, update, done, time.perf_counter(), spatial)
         self._tweens.append(tween)
         self._ensure_tick()
         return tween
@@ -102,67 +114,74 @@ class MotionClock:
             tween.cancelled = True
 
     def stop(self) -> None:
+        self._stopped = True
         self._tweens.clear()
-        if self._tick_id:
-            try:
-                self.root.after_cancel(self._tick_id)
-            except Exception:
-                pass
+        if self._tick_id is not None:
+            self.root.after_cancel(self._tick_id)
             self._tick_id = None
 
     def _ensure_tick(self) -> None:
-        if self._tick_id is None:
-            self._last = time.perf_counter()
+        if self._tweens and not self._running and self._tick_id is None and not self._stopped:
             self._tick_id = self.root.after(16, self._tick)
 
     def _tick(self) -> None:
         self._tick_id = None
+        self._running = True
         now = time.perf_counter()
-        # Swap the list first.  Callbacks are allowed to start the next tween
-        # (for example: cover -> switch workspace -> reveal) and those new
-        # tweens must survive this frame.
         running, self._tweens = self._tweens, []
-        for tween in running:
-            if tween.cancelled:
-                continue
-            elapsed = now - tween.started
-            if elapsed < tween.delay:
-                self._tweens.append(tween)
-                continue
-            raw = (elapsed - tween.delay) / tween.duration
-            if raw >= 1.0:
+        try:
+            for tween in running:
+                if tween.cancelled or self._stopped:
+                    continue
+                elapsed = now - tween.started - tween.delay
+                length = tween.duration
+                if MOTION_MODE != "full":
+                    length = 0 if MOTION_MODE == "off" or tween.spatial else min(length, 0.09)
+                if length and elapsed < 0:
+                    self._tweens.append(tween)
+                    continue
+                t = min(1.0, elapsed / length) if length else 1.0
                 try:
-                    tween.update(1.0)
-                except Exception:
-                    pass
-                if tween.done:
-                    try:
+                    tween.update(ease_out_cubic(t))
+                    if tween.cancelled or self._stopped:
+                        continue
+                    if t < 1.0:
+                        self._tweens.append(tween)
+                    elif tween.done:
                         tween.done()
-                    except Exception:
-                        pass
-            else:
-                try:
-                    tween.update(ease_out_quint(raw))
                 except Exception:
-                    pass
-                self._tweens.append(tween)
-        if self._tweens:
-            self._tick_id = self.root.after(16, self._tick)
+                    self.root.report_callback_exception(*sys.exc_info())
+        finally:
+            self._running = False
+            self._ensure_tick()
 
 
 class Animator:
-    """Compatibility wrapper around MotionClock."""
+    """A replaceable transition tied to the lifetime of a Tk widget."""
 
     def __init__(self, root: tk.Misc):
-        self.root = root
-        self.clock = MotionClock(root)
+        self.clock = MotionClock.shared(root)
         self._current: _Tween | None = None
+        root.bind("<Destroy>", lambda e: self.cancel() if e.widget is root else None, add="+")
+
+    @property
+    def active(self) -> bool:
+        return self._current is not None
 
     def cancel(self) -> None:
         self.clock.cancel(self._current)
         self._current = None
 
     def animate(self, duration: int, update: Callable[[float], None],
-                done: Callable[[], None] | None = None) -> None:
-        self.clock.cancel(self._current)
-        self._current = self.clock.animate(duration, update, done)
+                done: Callable[[], None] | None = None, *, spatial: bool = False) -> None:
+        self.cancel()
+
+        def finish():
+            self._current = None
+            if done:
+                done()
+
+        # A synchronous completion can itself start a new animation.
+        tween = self.clock.animate(duration, update, finish, spatial=spatial)
+        if tween is not None:
+            self._current = tween

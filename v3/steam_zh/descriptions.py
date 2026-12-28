@@ -15,7 +15,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from . import paths
 
@@ -63,10 +63,7 @@ def _clean(text: str) -> str:
 
 
 def fetch_one(appid: int, proxy: str | None = None, timeout: float = 10.0) -> str | None:
-    url = (
-        "https://store.steampowered.com/api/appdetails"
-        f"?appids={appid}&cc=cn&l=schinese"
-    )
+    url = f"https://store.steampowered.com/api/appdetails?appids={appid}&cc=cn&l=schinese"
     handlers = []
     if proxy:
         handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
@@ -98,10 +95,17 @@ def fetch_many(
     appids: list[int],
     proxy: str | None = None,
     delay: float = 0.7,
+    *,
+    should_stop: Callable[[], bool] | None = None,
+    progress: Callable[[int, int], None] | None = None,
 ) -> dict[str, str]:
     cache = load_cache()
     changed = False
-    for appid in appids:
+    for i, appid in enumerate(appids, 1):
+        if should_stop and should_stop():
+            break
+        if progress:
+            progress(i, len(appids))
         key = str(appid)
         if key in cache:
             continue

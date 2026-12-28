@@ -85,6 +85,13 @@ class GameInfo:
     owned: bool = False
     acf: Path | None = None
     library: Path | None = None
+    developers: list[str] = field(default_factory=list)
+    publishers: list[str] = field(default_factory=list)
+    franchises: list[str] = field(default_factory=list)
+    features: set[int] = field(default_factory=set)
+    primary_genre: int = 0
+    release_time: int = 0
+    languages: dict[str, set[str]] = field(default_factory=dict)
 
     @property
     def is_game(self) -> bool:
@@ -113,6 +120,48 @@ def _int_values(node: dict | list | None) -> list[int]:
         except (TypeError, ValueError):
             continue
     return out
+
+
+def _plan_fields(common, key_text) -> dict:
+    """Read the same subset of common.* in v29 entries and v30 shards."""
+
+    def children(node):
+        return node.children() if node is not None and node.type == appinfo.T_OBJECT else ()
+
+    def text(node):
+        if node.type == appinfo.T_STRING:
+            return node.value.decode("utf-8", "replace").strip()
+        return str(node.value) if isinstance(node.value, int) else ""
+
+    def enabled(node):
+        return text(node).casefold() in {"1", "true", "yes"}
+
+    fields = {key_text(c): c for c in children(common)}
+    result = {"developers": [], "publishers": [], "franchises": []}
+    for entry in children(fields.get("associations")):
+        parts = {key_text(c): text(c) for c in children(entry)}
+        role = parts.get("type", "").lower() + "s"
+        name = " ".join(parts.get("name", "").split())
+        if role in result and name and name not in result[role]:
+            result[role].append(name)
+    result["features"] = {
+        int(k)
+        for c in children(fields.get("category"))
+        if (k := key_text(c).removeprefix("category_")).isascii()
+        and k.isdecimal()
+        and len(k) < 6
+        and enabled(c)
+    }
+    for source, dest in (("primary_genre", "primary_genre"), ("steam_release_date", "release_time")):
+        value = text(fields[source]) if source in fields else ""
+        if value.isdecimal() and len(value) <= 11:
+            result[dest] = int(value)
+    result["languages"] = {
+        key_text(lang): {key_text(c) for c in children(lang) if enabled(c)}
+        for lang in children(fields.get("supported_languages"))
+        if lang.type == appinfo.T_OBJECT
+    }
+    return result
 
 
 def scan(
@@ -165,12 +214,15 @@ def scan(
             genre_ids = fields["genres"]
             tag_ids = fields["store_tags"]
             localized = fields["localized"]
+            shard, record = shards.by_appid[appid]
+            common, key_text = shard.common(record), shard._key_text
         else:
             assert ai is not None
             entry = ai.entry(appid)
             if entry is None:
                 continue
             common = ai.common(entry)
+            key_text = ai.key_text
             if common is None:
                 continue
             name_node = None
@@ -226,6 +278,7 @@ def scan(
                 owned=appid in owned,
                 acf=info["acf"] if info else None,
                 library=info["library"] if info else None,
+                **_plan_fields(common, key_text),
             )
         )
     out.sort(key=lambda g: (g.name.lower(), g.appid))

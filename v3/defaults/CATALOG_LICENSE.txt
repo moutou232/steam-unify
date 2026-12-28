@@ -1,0 +1,16 @@
+Steam 统译 · 公开游戏分类索引
+来源 Steam Games Dataset v67 (Martin Bustos / Fronkon Games, MIT)
+https://www.kaggle.com/datasets/fronkongames/steam-games-dataset/versions/67
+https://github.com/FronkonGames/Steam-Games-Scraper
+标签编号参考 https://store.steampowered.com/tagdata/populartags/english
+
+本索引筛选并转换 AppID、类型和标签编号、游玩方式、开发商、发行商、年份和中文支持字段。
+部分题材以标题和简短介绍中的关键词推测，部分系列由标题共有部分与开发商或发行商推测。\n不含商店介绍、图片、音视频、用户评价或玩家数据。Steam 和各游戏商标归各自权利人所有。
+
+Copyright (c) 2022 Martin Bustos
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.

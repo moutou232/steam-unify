@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 import shutil
 import sys
+import tempfile
+from functools import lru_cache
 from pathlib import Path
 
 _DATA_DIR: Path | None = None
@@ -28,16 +30,22 @@ def resource_dir() -> Path:
     return app_dir()
 
 
+@lru_cache(maxsize=1)
 def resource_data_dir() -> Path:
-    return resource_dir() / "data"
+    """The bundled path is fixed for the process. Avoid resolving it for every game."""
+    return resource_dir() / "defaults"
+
+
+def data_file(name: str) -> Path:
+    custom = data_dir() / name
+    return custom if custom.is_file() else resource_data_dir() / name
 
 
 def _writable_dir(path: Path) -> bool:
     try:
         path.mkdir(parents=True, exist_ok=True)
-        probe = path / ".write_test"
-        probe.write_text("", encoding="utf-8")
-        probe.unlink()
+        with tempfile.TemporaryFile(dir=path):
+            pass
         return True
     except OSError:
         return False
@@ -73,7 +81,8 @@ def ensure_data() -> Path:
     target = data_dir()
     source = resource_data_dir()
     if source != target and source.is_dir():
-        for src in source.iterdir():
+        for name in ("category_model.json", "official_names.json"):
+            src = source / name
             if not src.is_file():
                 continue
             dst = target / src.name

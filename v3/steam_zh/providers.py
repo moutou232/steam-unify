@@ -7,24 +7,29 @@ never prevent the rest from returning.
 from __future__ import annotations
 
 import json
+import html
+import os
+import unicodedata
 import re
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
 from . import category_model, paths, translate
 from .metadata import GameInfo
-from .state import State
+from .state import DEFAULT_SETTINGS, State, stage_name
 
 CACHE_PATH = paths.data_dir() / "provider_cache.json"
 CACHE_TTL = 30 * 24 * 3600
-ERROR_TTL = 24 * 3600
+ERROR_TTL = 6 * 3600
+CACHE_BATCH = 32
+BROWSE_BATCH = 40
 CJK_RE = re.compile(r"[\u3400-\u9fff]")
 
 PRIORITY = {
@@ -35,7 +40,7 @@ PRIORITY = {
     "3dm": 80,
     "steam_store": 86,
     "steam_china": 76,
-    "steamdb": 60,
+    "steam_browse": 86,
     "mymemory": 20,
 }
 
@@ -47,7 +52,7 @@ BASE_CONFIDENCE = {
     "3dm": 0.85,
     "steam_store": 0.92,
     "steam_china": 0.9,
-    "steamdb": 0.78,
+    "steam_browse": 0.92,
     "mymemory": 0.45,
 }
 
@@ -55,24 +60,17 @@ LABELS = {
     "steam_official": "Steam 内置中文",
     "steam_store": "Steam 商店",
     "steam_china": "蒸汽平台",
-    "steamdb": "SteamDB",
+    "steamdb": "SteamDB（手动参考）",
+    "steam_browse": "Steam 批量查询",
     "xiaoheihe": "小黑盒",
     "3dm": "3DM",
     "dictionary": "内置词典",
+    "offline_hint": "离线直译 · 待确认",
     "mymemory": "MyMemory 机翻",
     "manual": "手动选择",
 }
 
-DEFAULT_SOURCE_ORDER = [
-    "xiaoheihe",
-    "steam_official",
-    "dictionary",
-    "steam_store",
-    "3dm",
-    "steam_china",
-    "steamdb",
-    "mymemory",
-]
+DEFAULT_SOURCE_ORDER = list(DEFAULT_SETTINGS["source_priority"])
 
 
 @dataclass
@@ -88,7 +86,8 @@ class NameCandidate:
     def as_dict(self) -> dict[str, Any]:
         return {
             "source": self.source,
-            "label": LABELS.get(self.source, self.source),
+            "label": (self.detail if self.source == "dictionary" and self.detail.startswith("内置词典 · ")
+                      else LABELS.get(self.source, self.source)),
             "name": self.name,
             "confidence": round(self.confidence, 3),
             "url": self.url,
@@ -125,6 +124,7 @@ class NameResolution:
 
 
 _CACHE_LOCK = threading.Lock()
+_CACHE_DIRTY = 0
 _MEMORY_CACHE: dict[str, Any] | None = None
 
 
@@ -134,7 +134,7 @@ def _load_cache() -> dict[str, Any]:
         return _MEMORY_CACHE
     try:
         data = json.loads(CACHE_PATH.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         data = {}
     _MEMORY_CACHE = data if isinstance(data, dict) else {}
     return _MEMORY_CACHE
@@ -146,14 +146,13 @@ def _save_cache(data: dict[str, Any]) -> None:
     path = CACHE_PATH
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-    import os
+    tmp.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
 
     os.replace(tmp, path)
 
 
 def _cache_key(appid: int, kind: str, source: str) -> str:
-    return f"{appid}:{kind}:{source}"
+    return f"v2:{appid}:{kind}:{source}"
 
 
 def _cache_get(appid: int, kind: str, source: str) -> dict[str, Any] | None:
@@ -162,24 +161,36 @@ def _cache_get(appid: int, kind: str, source: str) -> dict[str, Any] | None:
         item = data.get(_cache_key(appid, kind, source))
     if not isinstance(item, dict):
         return None
-    age = time.time() - float(item.get("at", 0))
-    ttl = ERROR_TTL if item.get("status") != "ok" else CACHE_TTL
-    if age > ttl:
+    try:
+        age = time.time() - float(item.get("at", 0))
+    except (TypeError, ValueError):
         return None
-    # The old Xiaoheihe search endpoint is retired.  Do not let its cached
-    # failures suppress the new appid-detail implementation for 24 hours.
-    if source == "xiaoheihe" and item.get("status") != "ok":
-        return None
-    return item
+    ttl = CACHE_TTL if item.get("status") == "ok" else ERROR_TTL
+    return item if 0 <= age < ttl else None
 
 
-def _cache_put(appid: int, kind: str, source: str, value: dict[str, Any]) -> None:
+def _flush_cache() -> None:
+    global _CACHE_DIRTY
     with _CACHE_LOCK:
-        data = _load_cache()
-        value = dict(value)
-        value["at"] = time.time()
-        data[_cache_key(appid, kind, source)] = value
-        _save_cache(data)
+        if _CACHE_DIRTY:
+            try:
+                _save_cache(_load_cache())
+            except OSError:
+                # Disk cache is optional. A valid translation must still reach the UI.
+                return
+            _CACHE_DIRTY = 0
+
+
+def _cache_put(appid: int, kind: str, source: str, value: dict[str, Any], *, defer=False) -> None:
+    global _CACHE_DIRTY
+    if value.get("status") not in {"ok", "no-result", "no-cjk", "no-match", "low-quality"}:
+        return
+    with _CACHE_LOCK:
+        _load_cache()[_cache_key(appid, kind, source)] = dict(value, at=time.time())
+        _CACHE_DIRTY += 1
+        full = _CACHE_DIRTY >= CACHE_BATCH
+    if full or not defer:
+        _flush_cache()
 
 
 def _text(
@@ -196,8 +207,7 @@ def _text(
     if headers:
         base_headers.update(headers)
     req = urllib.request.Request(url, headers=base_headers)
-    handlers = [urllib.request.ProxyHandler({"http": proxy, "https": proxy} if proxy else {})]
-    opener = urllib.request.build_opener(*handlers)
+    opener = translate._opener(proxy)
     with opener.open(req, timeout=timeout) as resp:
         raw = resp.read(2_000_000)
         enc = resp.headers.get_content_charset() or "utf-8"
@@ -208,8 +218,15 @@ def _text(
 
 
 def _clean_name(text: str) -> str:
+    if not isinstance(text, str):
+        return ""
     text = translate.clean_text(text)
-    return text if CJK_RE.search(text) else ""
+    if (not CJK_RE.search(text) or len(text) > 180
+            or re.search(r"[\x00-\x1f\ufffd\u3040-\u30ff\uac00-\ud7af\uff61-\uff9f\u202a-\u202e\u2066-\u2069<>]|https?://|MYMEMORY WARNING", text, re.I)
+            or text in {"小黑盒", "页面不存在", "找不到游戏", "访问受限", "系统错误"}
+            or re.search(r"安全验证|访问验证|请先登录|请求过于频繁|人机验证|验证码|页面出错", text)):
+        return ""
+    return text
 
 
 def _similarity(a: str, b: str) -> float:
@@ -229,19 +246,76 @@ def _source_quality(source: str, game: GameInfo, name: str) -> float:
         q = 1.0
     elif _similarity(name, game.name) > 0.6:
         q = 0.75
-    if source in ("steam_official", "dictionary", "manual"):
+    if source in ("steam_official", "dictionary", "manual", "steam_browse", "steam_store", "steam_china", "xiaoheihe"):
         q = max(q, 0.95)
     return q
 
 
+def _machine_eligible(name: str) -> bool:
+    # Short identifiers and all-capital proper names often become unrelated
+    # dictionary words ("AIR" -> "空气"). Try game-specific sources instead.
+    text = name.strip().rstrip("™®").strip()
+    return bool(text and len(text.encode("utf-8")) <= 500
+                and not re.search(r"[\u3040-\u30ff\uac00-\ud7af]", text)
+                and not re.fullmatch(r"[A-Z0-9_-]{1,16}|[a-zA-Z0-9]{1,3}", text))
+
+
+# Historical local aliases and community titles for a different release.
+_REJECTED_TITLES = {
+    802890: {"Muv-Luv：替代篇"},
+    730: {"反恐精英：全球攻势", "反恐精英:全球攻势"},
+    397720: {"三国志人物编辑器"},
+    310360: {"寒蝉鸣泣之时：鬼影"},
+    24010: {"经典模拟列车2024"},
+    232770: {"谍血街头"},
+    1449560: {"地铁：离乡 完全版"},
+}
+
+
+def _rejected_title(appid: int, source: str, title: str) -> bool:
+    return source not in {"manual", "dictionary"} and title in _REJECTED_TITLES.get(appid, ())
+
+
 def _make_candidate(source: str, game: GameInfo, name: str, url: str = "", detail: str = "") -> NameCandidate | None:
     name = _clean_name(name)
-    if not name:
+    if not name or _rejected_title(game.appid, source, name):
+        return None
+    if source == "mymemory" and not _machine_eligible(game.name):
         return None
     q = _source_quality(source, game, name)
     confidence = BASE_CONFIDENCE.get(source, 0.4) * q
     score = confidence * 100 + PRIORITY.get(source, 0)
     return NameCandidate(source, name, confidence, url, "ok", detail, score)
+
+
+def _dictionary_candidate(game: GameInfo, dictionary: dict[str, str]) -> NameCandidate | None:
+    name = dictionary.get(str(game.appid))
+    if not name:
+        return None
+    source = translate.dictionary_source(game.appid, name)
+    if source:
+        # A cached community name must not mask a localized title added by the publisher.
+        official = _clean_name(game.official_zh or "")
+        if (source not in ("store", "client") and official and official != name
+                and not _rejected_title(game.appid, "steam_official", official)):
+            return None
+        if _rejected_title(game.appid, "steam_official", name):
+            return None
+    detail = "内置词典"
+    url = ""
+    if source:
+        detail += " · " + translate.SOURCES[source]
+        if source in ("store", "description"):
+            url = f"https://store.steampowered.com/app/{game.appid}/?l=schinese"
+    return _make_candidate("dictionary", game, name, url, detail)
+
+
+def _original_chinese(game: GameInfo) -> str:
+    # Some Japanese titles use only kanji. These forms are not standard
+    # simplified or traditional Chinese. Do not label them as translations.
+    if not game.has_cjk or translate.JAPANESE_FORMS.search(game.name):
+        return ""
+    return game.name
 
 
 def _local_candidates(game: GameInfo, dictionary: dict[str, str]) -> list[NameCandidate]:
@@ -253,12 +327,9 @@ def _local_candidates(game: GameInfo, dictionary: dict[str, str]) -> list[NameCa
                             "appinfo name_localized")
         if c:
             out.append(c)
-    dict_name = dictionary.get(str(game.appid))
-    if dict_name:
-        c = _make_candidate("dictionary", game, dict_name, "", "内置词典")
-        if c:
-            out.append(c)
-    if game.has_cjk:
+    if candidate := _dictionary_candidate(game, dictionary):
+        out.append(candidate)
+    if _original_chinese(game):
         c = _make_candidate("steam_official", game, game.name,
                             f"https://store.steampowered.com/app/{game.appid}/",
                             "原名已是中文")
@@ -267,197 +338,174 @@ def _local_candidates(game: GameInfo, dictionary: dict[str, str]) -> list[NameCa
     return out
 
 
-def _fetch_steamdb(game: GameInfo, proxy: str | None, timeout: float) -> dict[str, Any]:
-    url = f"https://steamdb.info/app/{game.appid}/"
-    try:
-        status, text = _text(url, proxy, timeout)
-    except urllib.error.HTTPError as exc:
-        return {"status": f"http {exc.code}", "candidate": None, "url": url}
-    except Exception as exc:
-        return {"status": type(exc).__name__, "candidate": None, "url": url}
-    if status >= 400:
-        return {"status": f"http {status}", "candidate": None, "url": url}
-    # SteamDB is mainly a reference; only accept an explicit CJK name in the
-    # page title/og:title, never an English title as a Chinese translation.
-    m = re.search(r'<meta[^>]+property="og:title"[^>]+content="([^"]+)"', text, re.I)
-    if not m:
-        m = re.search(r"<title[^>]*>(.*?)</title>", text, re.I | re.S)
-    name = _clean_name(m.group(1) if m else "")
-    if not name:
-        return {"status": "no-cjk", "candidate": None, "url": url}
-    return {"status": "ok", "candidate": {"name": name}, "url": url}
+def _result(name: str = "", url: str = "", status: str = "no-cjk") -> dict[str, Any]:
+    clean = _clean_name(name)
+    return {"status": "ok" if clean else status,
+            "candidate": {"name": clean, "url": url} if clean else None, "url": url}
+
+
+def _error_code(exc: Exception) -> str:
+    if isinstance(exc, urllib.error.HTTPError):
+        return f"http {exc.code}"
+    if isinstance(exc, TimeoutError) or isinstance(getattr(exc, "reason", None), TimeoutError):
+        return "timeout"
+    if isinstance(exc, (ValueError, AttributeError, TypeError)):
+        return "bad-response"
+    return type(exc).__name__
+
+
+def _title_key(name: str) -> str:
+    name = unicodedata.normalize("NFKC", html.unescape(name).replace("™", "").replace("®", ""))
+    name = name.casefold()
+    roman = {"ii": "2", "iii": "3", "iv": "4", "v": "5", "vi": "6",
+             "vii": "7", "viii": "8", "ix": "9", "x": "10"}
+    name = re.sub(r"\b(?:ii|iii|iv|v|vi|vii|viii|ix|x)\b", lambda m: roman[m[0]], name)
+    return re.sub(r"[\W_]+", "", name)
+
+
+def _3dm_hits(game: GameInfo, text: str) -> list[tuple[str, str, str]]:
+    hits = {}
+    key = _title_key(game.name)
+    for anchor in re.finditer(r"<a\b([^>]*)>(.*?)</a>", text, re.I | re.S):
+        attrs, body = anchor.groups()
+        href = re.search(r"""\bhref\s*=\s*["']([^"']+)["']""", attrs, re.I)
+        if not href:
+            continue
+        url = urllib.parse.urljoin("https://www.3dmgame.com/", href[1])
+        page = re.fullmatch(r"https?://www\.3dmgame\.com/games/([a-z0-9_-]+)/?", url, re.I)
+        if not page:
+            continue
+        name = _clean_name(re.sub("<[^>]+>", "", body))
+        if not name or any(x in name for x in ("下载", "攻略", "新闻", "论坛", "专题", "登录", "注册")):
+            continue
+        # A search for the original frequently also returns its sequel.
+        if re.findall(r"\d+", _title_key(name)) != re.findall(r"\d+", key):
+            continue
+        slug = page[1].lower()
+        hits.setdefault(slug, (slug, name, f"https://www.3dmgame.com/games/{slug}/"))
+    return list(hits.values())
 
 
 def _parse_3dm(game: GameInfo, text: str, url: str) -> NameCandidate | None:
-    candidates: list[tuple[float, str, str]] = []
-    blocked = ("3dmgame", "登录", "注册", "商城", "论坛", "首页", "专题", "下载", "攻略", "新闻")
-    for m in re.finditer(r'<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>', text, re.I | re.S):
-        href = m.group(1)
-        label = re.sub(r"<[^>]+>", "", m.group(2))
-        label = translate.clean_text(label)
-        if not CJK_RE.search(label):
-            continue
-        if any(word in label for word in blocked):
-            continue
-        # Only real game pages; without this, site navigation/ads like
-        # "关于3DMGAME" become false translations.
-        if "/games/" not in href:
-            continue
-        score = _similarity(label, game.name) + 0.4
-        candidates.append((score, label, href))
-    if not candidates:
-        return None
-    candidates.sort(reverse=True)
-    _, name, href = candidates[0]
-    if href.startswith("/"):
-        href = "https://www.3dmgame.com" + href
-    return _make_candidate("3dm", game, name, href, "3DM 游戏页")
+    key = _title_key(game.name)
+    for slug, name, page in _3dm_hits(game, text):
+        if key and key in (_title_key(slug), _title_key(name)):
+            return _make_candidate("3dm", game, name, page, "3DM 游戏页")
+    return None
 
 
 def _fetch_3dm(game: GameInfo, proxy: str | None, timeout: float) -> dict[str, Any]:
-    url = "https://so.3dmgame.com/?keyword=" + urllib.parse.quote(game.name)
-    try:
-        status, text = _text(url, proxy, timeout)
-    except Exception as exc:
-        return {"status": type(exc).__name__, "candidate": None, "url": url}
+    url = "https://so.3dmgame.com/?keyword=" + urllib.parse.quote(game.name, safe="")
+    started = time.monotonic()
+    status, text = _text(url, proxy, timeout)
     if status >= 400:
-        return {"status": f"http {status}", "candidate": None, "url": url}
-    c = _parse_3dm(game, text, url)
-    return {"status": "ok" if c else "no-match",
-            "candidate": {"name": c.name, "url": c.url} if c else None,
-            "url": url}
+        return _result(url=url, status=f"http {status}")
+    candidate = _parse_3dm(game, text, url)
+    if candidate:
+        return _result(candidate.name, candidate.url)
+    # Short Chinese slugs (e.g. hshwk) need independent English-title evidence.
+    hits = _3dm_hits(game, text)
+    if len(hits) == 1:
+        _, name, page = hits[0]
+        remaining = timeout - (time.monotonic() - started)
+        if remaining <= 0:
+            return _result(url=page, status="timeout")
+        code, detail = _text(page, proxy, remaining)
+        if code >= 400:
+            return _result(url=page, status=f"http {code}")
+        titles = re.findall(r"<span\b[^>]*>\s*[（(]([^<>]{1,180}?)[）)]\s*</span>", detail, re.I)
+        if any(_title_key(game.name) == _title_key(t) for t in titles):
+            return _result(name, page)
+    return _result(url=url, status="no-match")
 
 
 def _fetch_xiaoheihe(game: GameInfo, proxy: str | None, timeout: float) -> dict[str, Any]:
-    """Read the public Xiaoheihe game name by Steam appid.
+    """The old web detail API returns 404. Use the public AppID share page."""
+    url = f"https://api.xiaoheihe.cn/game/get_game_detail_share/?steam_appid={game.appid}"
+    code, text = _text(url, proxy, timeout)
+    if code >= 400:
+        return _result(url=url, status=f"http {code}")
+    match = re.search(r"heybox://opengame\?appid=(\d*)", text)
+    if match and match[1] != str(game.appid):
+        return _result(url=url, status="wrong-appid" if match[1] else "no-result")
+    title = re.search(r"<title[^>]*>(.*?)</title>", text, re.I | re.S)
+    raw = title[1] if title else ""
+    if not raw.strip():
+        og = re.search(r"""<meta\b(?=[^>]*property=["']og:title["'])[^>]*content=["'](.*?)["']""",
+                       text, re.I | re.S)
+        raw = og[1] if og else ""
+    name = re.sub(r"\s*[-|—]\s*小黑盒.*$", "", raw.strip())
+    if not match:
+        return _result(url=url, status="unverified-page")
+    return _result(name, url)
 
-    The old /bbs/app/api/general/search/v1 endpoint now requires signed
-    hkey/_time/nonce parameters and returns {"status": "failed"}.  The public
-    game detail page accepts a Steam appid plus a timestamp and needs no login.
-    """
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                      "(KHTML, like Gecko) Chrome/120 Safari/537.36",
-        "Accept": "application/json, text/html, */*",
-        "Referer": "https://www.xiaoheihe.cn/",
-        "Origin": "https://www.xiaoheihe.cn",
-        "Accept-Language": "zh-CN,zh;q=0.9",
-    }
-    stamp = int(time.time())
-    url = (
-        "https://api.xiaoheihe.cn/game/web/get_game_detail"
-        f"?appid={game.appid}&_time={stamp}"
-    )
-    last_status = "no-result"
-    try:
-        status, text = _text(url, proxy, timeout, headers=headers)
-    except Exception as exc:
-        status, text = 0, ""
-        last_status = type(exc).__name__
-    if status and status < 400:
-        try:
-            data = json.loads(text)
-        except json.JSONDecodeError:
-            last_status = "bad-json"
-        else:
-            result = data.get("result") if isinstance(data, dict) else None
-            if isinstance(result, dict):
-                names = [result.get("name")]
-                topic = result.get("topic_detail")
-                if isinstance(topic, dict):
-                    names.append(topic.get("name"))
-                    topic_game = topic.get("game")
-                    if isinstance(topic_game, dict):
-                        names.append(topic_game.get("name"))
-                for raw in names:
-                    name = _clean_name(str(raw or ""))
-                    if name:
-                        return {
-                            "status": "ok",
-                            "candidate": {"name": name, "url": url},
-                            "url": url,
-                        }
-                last_status = "no-cjk"
-            else:
-                last_status = "no-result"
-    elif status >= 400:
-        last_status = f"http {status}"
 
-    # Public share page fallback: its <title> contains the localized name.
-    share_url = (
-        "https://api.xiaoheihe.cn/game/get_game_detail_share/"
-        f"?steam_appid={game.appid}"
-    )
-    try:
-        status, text = _text(share_url, proxy, timeout, headers=headers)
-    except Exception as exc:
-        return {"status": type(exc).__name__, "candidate": None, "url": share_url}
-    if status >= 400:
-        return {"status": f"http {status}", "candidate": None, "url": share_url}
-    raw = ""
-    m = re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\'](.*?)["\']',
-                  text, re.I | re.S)
-    if m:
-        raw = m.group(1)
-    if not raw:
-        m = re.search(r"<title[^>]*>(.*?)</title>", text, re.I | re.S)
-        if m:
-            raw = m.group(1)
-    raw = re.sub(r"<[^>]+>", "", raw)
-    raw = re.sub(r"\s*[-|—]\s*小黑盒.*$", "", raw).strip()
-    name = _clean_name(raw)
-    if name:
-        return {
-            "status": "ok",
-            "candidate": {"name": name, "url": share_url},
-            "url": share_url,
-        }
-    return {"status": last_status if last_status != "no-result" else "no-cjk",
-            "candidate": None, "url": share_url}
+def _fetch_store(game: GameInfo, proxy: str | None, timeout: float, host: str) -> dict[str, Any]:
+    url = f"https://{host}/app/{game.appid}/?l=schinese"
+    api = f"https://{host}/api/appdetails?appids={game.appid}&cc=cn&l=schinese&filters=basic"
+    data = translate.http_json(api, proxy, timeout=timeout)
+    item = data.get(str(game.appid), {})
+    if not item.get("success"):
+        return _result(url=url, status="no-result")
+    info = item.get("data") or {}
+    if str(info.get("steam_appid")) != str(game.appid):
+        return _result(url=url, status="wrong-appid")
+    return _result(info.get("name", ""), url)
 
 
 def _fetch_steam_china(game: GameInfo, proxy: str | None, timeout: float) -> dict[str, Any]:
-    url = f"https://store.steampowered.com/app/{game.appid}/"
-    name = translate.steam_china(game.appid, proxy)
-    if name:
-        return {"status": "ok", "candidate": {"name": name, "url": url}, "url": url}
-    return {"status": "no-result", "candidate": None, "url": url}
+    return _fetch_store(game, proxy, timeout, "store.steamchina.com")
 
 
 def _fetch_steam_store(game: GameInfo, proxy: str | None, timeout: float) -> dict[str, Any]:
-    url = f"https://store.steampowered.com/app/{game.appid}/"
-    name = translate.steam_store(game.appid, proxy)
-    if name:
-        return {"status": "ok", "candidate": {"name": name, "url": url}, "url": url}
-    name = translate.steam_china(game.appid, proxy)
-    if name:
-        return {"status": "ok", "candidate": {"name": name, "url": url}, "url": url}
-    return {"status": "no-result", "candidate": None, "url": url}
+    return _fetch_store(game, proxy, timeout, "store.steampowered.com")
+
+
+def _browse_items(appids: list[int], proxy: str | None, timeout: float) -> dict[int, dict]:
+    query = {"ids": [{"appid": i} for i in appids],
+             "context": {"language": "schinese", "country_code": "CN"}}
+    url = "https://api.steampowered.com/IStoreBrowseService/GetItems/v1/?" + urllib.parse.urlencode(
+        {"input_json": json.dumps(query, separators=(",", ":"))})
+    data = translate.http_json(url, proxy, timeout=timeout)
+    items = data.get("response", {}).get("store_items")
+    if not isinstance(items, list):
+        raise ValueError("missing store_items")
+    results = {i: _result(status="no-result") for i in appids}
+    for item in items:
+        appid = item.get("appid")
+        if appid in results and item.get("success") == 1:
+            results[appid] = _result(item.get("name", ""),
+                                     f"https://store.steampowered.com/app/{appid}/?l=schinese")
+    return results
+
+
+def _fetch_steam_browse(game: GameInfo, proxy: str | None, timeout: float) -> dict[str, Any]:
+    return _browse_items([game.appid], proxy, timeout)[game.appid]
 
 
 def _fetch_mymemory(game: GameInfo, proxy: str | None, timeout: float) -> dict[str, Any]:
-    query = urllib.parse.quote(game.name)
-    url = (
-        "https://api.mymemory.translated.net/get"
-        f"?q={query}&langpair=en|zh-CN"
-    )
-    try:
-        data = translate.http_json(url, proxy, timeout=timeout)
-        name = str(data.get("responseData", {}).get("translatedText", ""))
-    except Exception:
-        return {"status": "error", "candidate": None, "url": ""}
-    name = _clean_name(name)
-    if name and "MYMEMORY WARNING" not in name.upper():
-        return {"status": "ok", "candidate": {"name": name}, "url": ""}
-    return {"status": "no-result", "candidate": None, "url": ""}
+    if not _machine_eligible(game.name):
+        return _result(status="unsupported-title")
+    query = urllib.parse.urlencode({"q": game.name, "langpair": "en|zh-CN"})
+    data = translate.http_json("https://api.mymemory.translated.net/get?" + query, proxy, timeout=timeout)
+    status = str(data.get("responseStatus", ""))
+    if data.get("quotaFinished") or status == "429":
+        return _result(status="http 429")
+    if status != "200":
+        return _result(status="bad-response")
+    name = (data.get("responseData") or {}).get("translatedText", "")
+    if (re.search(r"[\u3400-\u9fff][xX*×]+[\u3400-\u9fff]", name)
+            or re.findall(r"\d+", _title_key(name)) != re.findall(r"\d+", _title_key(game.name))):
+        return _result(status="low-quality")
+    return _result(name)
 
 
 PROVIDER_FUNCS: dict[str, Callable] = {
-    "steamdb": _fetch_steamdb,
-    "3dm": _fetch_3dm,
     "xiaoheihe": _fetch_xiaoheihe,
+    "steam_browse": _fetch_steam_browse,
     "steam_store": _fetch_steam_store,
     "steam_china": _fetch_steam_china,
+    "3dm": _fetch_3dm,
     "mymemory": _fetch_mymemory,
 }
 
@@ -469,6 +517,8 @@ def normalize_priority_order(value: Any) -> list[str]:
     if isinstance(value, (list, tuple)):
         for item in value:
             source = str(item).strip()
+            if source == "steamdb":
+                source = "steam_browse"
             if source in known and source not in supplied:
                 supplied.append(source)
     for source in known:
@@ -513,10 +563,10 @@ def reselect_cached_candidates(
     order = normalize_priority_order(priority_order)
     rank = _priority_rank(order)
     changed = 0
-    for rec in state.apps.values():
+    for appid, rec in state.apps.items():
         if rec.get("skipped") or rec.get("locked"):
             continue
-        if str(rec.get("name_selected_by") or "") == "manual":
+        if rec.get("source") == "manual" or rec.get("name_selected_by") == "manual":
             continue
         raw = rec.get("name_candidates")
         if not isinstance(raw, list) or not raw:
@@ -527,7 +577,11 @@ def reselect_cached_candidates(
                 continue
             source = str(item.get("source") or "")
             name = _clean_name(str(item.get("name") or ""))
-            if not source or not name:
+            if source not in DEFAULT_SOURCE_ORDER or not name:
+                continue
+            if _rejected_title(int(appid), source, name):
+                continue
+            if source == "mymemory" and not _machine_eligible(rec.get("orig_name") or ""):
                 continue
             candidates.append(NameCandidate(
                 source=source,
@@ -547,8 +601,9 @@ def reselect_cached_candidates(
         best = sorted(candidates, key=key)[0]
         if (str(rec.get("zh_name") or "") != best.name
                 or str(rec.get("source") or "") != best.source):
-            rec["zh_name"] = best.name
+            stage_name(rec, best.name)
             rec["source"] = best.source
+            rec["name_selected_source"] = best.source
             rec["detail"] = best.detail or LABELS.get(best.source, best.source)
             rec["source_url"] = best.url
             rec["name_confidence"] = best.confidence
@@ -557,6 +612,15 @@ def reselect_cached_candidates(
     if changed:
         state.save()
     return changed
+
+
+def _offline_hint(game: GameInfo) -> NameCandidate | None:
+    # A word-for-word gloss is not a translation source. In particular it
+    # cannot participate in automatic source selection or cache reselection.
+    text = _clean_name(translate.title_hint(game))
+    if not text:
+        return None
+    return NameCandidate("offline_hint", text, 0.0, detail="按英文词义组合，仅供手动参考")
 
 
 def fetch_name_candidates(
@@ -571,51 +635,28 @@ def fetch_name_candidates(
     dictionary = translate.load_dictionary()
     candidates = _local_candidates(game, dictionary)
     errors: list[str] = []
-    wanted = sources or (["steamdb", "3dm", "xiaoheihe", "steam_store", "mymemory"] if network else [])
-    if network:
-        def run(source: str) -> tuple[str, dict[str, Any]]:
-            cached = _cache_get(game.appid, "name", source)
-            if cached:
-                return source, cached
-            try:
-                result = PROVIDER_FUNCS[source](game, proxy, timeout)
-            except Exception as exc:
-                result = {"status": type(exc).__name__, "candidate": None, "url": ""}
-            _cache_put(game.appid, "name", source, result)
-            return source, result
-
-        with ThreadPoolExecutor(max_workers=min(4, len(wanted))) as pool:
-            futures = [pool.submit(run, s) for s in wanted if s in PROVIDER_FUNCS]
-            deadline = time.monotonic() + max(timeout + 1.0, 8.0)
-            try:
-                for future in as_completed(
-                    futures, timeout=max(0.1, deadline - time.monotonic())
-                ):
-                    try:
-                        source, result = future.result()
-                    except Exception as exc:
-                        errors.append(type(exc).__name__)
-                        continue
-                    status = str(result.get("status") or "")
-                    payload = result.get("candidate")
-                    url = str(result.get("url") or "")
-                    if isinstance(payload, dict) and payload.get("name"):
-                        c = _make_candidate(
-                            source, game, str(payload["name"]), url or str(payload.get("url") or ""),
-                            status,
-                        )
-                        if c:
-                            candidates.append(c)
-                    if status not in ("ok",):
-                        errors.append(f"{source}: {status}")
-            except TimeoutError:
-                errors.append("部分来源超时，已使用已返回结果")
-            finally:
-                for future in futures:
-                    future.cancel()
+    wanted = list(PROVIDER_FUNCS) if sources is None else list(dict.fromkeys(sources))
+    wanted = [s for s in wanted if s in PROVIDER_FUNCS]
+    if network and wanted:
+        with ThreadPoolExecutor(max_workers=len(wanted)) as pool:
+            jobs = {pool.submit(fetch_source_candidate, game, source, proxy=proxy,
+                                timeout=timeout, defer=True): source for source in wanted}
+            for future in as_completed(jobs):
+                source = jobs[future]
+                try:
+                    status, candidate = future.result()
+                except Exception as exc:
+                    status, candidate = _error_code(exc), None
+                if candidate:
+                    candidates.append(candidate)
+                else:
+                    errors.append(f"{LABELS[source]}：{status_text(status)}")
+        _flush_cache()
 
     unique = order_name_candidates(candidates, priority_order)
     selected = unique[0] if unique else None
+    if not unique and (hint := _offline_hint(game)):
+        unique.append(hint)
     return NameResolution(unique, selected, errors)
 
 
@@ -631,55 +672,186 @@ def fetch_source_candidate(
     proxy: str | None = None,
     timeout: float = 5.0,
     dictionary: dict[str, str] | None = None,
+    defer: bool = False,
 ) -> tuple[str, NameCandidate | None]:
     """Fetch one source for one game.  Used by phase-ordered translation."""
     if source == "steam_official":
-        raw = game.official_zh or (game.name if game.has_cjk else "")
+        official = _clean_name(game.official_zh or "")
+        raw = official or _original_chinese(game)
         candidate = _make_candidate(
             "steam_official", game, raw,
             f"https://store.steampowered.com/app/{game.appid}/",
-            "appinfo name_localized" if game.official_zh else "原名已是中文",
+            "appinfo name_localized" if official else "当前库名已含中文",
         )
         return ("ok" if candidate else "no-result", candidate)
     if source == "dictionary":
         dictionary = dictionary if dictionary is not None else translate.load_dictionary()
-        candidate = _make_candidate(
-            "dictionary", game, dictionary.get(str(game.appid), ""), "", "内置词典"
-        )
+        candidate = _dictionary_candidate(game, dictionary)
         return ("ok" if candidate else "no-result", candidate)
     if not network:
         return "network-disabled", None
     if source not in PROVIDER_FUNCS:
         return "unsupported", None
 
-    cached = _cache_get(game.appid, "name", source)
-    if cached:
-        payload = cached.get("candidate")
-        status = str(cached.get("status") or "")
-        if isinstance(payload, dict) and payload.get("name"):
-            candidate = _make_candidate(
-                source, game, str(payload["name"]),
-                str(cached.get("url") or payload.get("url") or ""),
-                LABELS.get(source, source),
-            )
-            return ("ok" if candidate else "no-cjk"), candidate
-        return status or "no-result", None
+    if source == "mymemory" and not _machine_eligible(game.name):
+        return "unsupported-title", None
+    result = _cache_get(game.appid, "name", source)
+    if source in ("3dm", "mymemory") and result and result.get("query") != game.name:
+        result = None
+    if not result:
+        try:
+            result = PROVIDER_FUNCS[source](game, proxy, timeout)
+        except Exception as exc:
+            return _error_code(exc), None
+        if source in ("3dm", "mymemory"):
+            result["query"] = game.name
+        _cache_put(game.appid, "name", source, result, defer=defer)
+    return _candidate_from_result(game, source, result)
 
-    try:
-        result = PROVIDER_FUNCS[source](game, proxy, timeout)
-    except Exception as exc:
-        result = {"status": type(exc).__name__, "candidate": None, "url": ""}
-    _cache_put(game.appid, "name", source, result)
-    status = str(result.get("status") or "")
+
+def _candidate_from_result(game: GameInfo, source: str, result: dict) -> tuple[str, NameCandidate | None]:
     payload = result.get("candidate")
-    if isinstance(payload, dict) and payload.get("name"):
-        candidate = _make_candidate(
-            source, game, str(payload["name"]),
-            str(result.get("url") or payload.get("url") or ""),
-            LABELS.get(source, source),
-        )
+    if result.get("status") == "ok" and isinstance(payload, dict):
+        candidate = _make_candidate(source, game, payload.get("name", ""),
+                                    payload.get("url") or result.get("url", ""), LABELS[source])
         return ("ok" if candidate else "no-cjk"), candidate
-    return status or "no-result", None
+    return result.get("status") or "no-result", None
+
+
+def status_text(code: str) -> str:
+    return {
+        "ok": "正常", "no-cjk": "未提供简体中文名", "no-result": "查无条目",
+        "no-match": "未找到可靠匹配", "wrong-appid": "游戏编号不符",
+        "low-quality": "已过滤可疑译名", "unverified-page": "无法验证页面",
+        "bad-response": "返回格式异常", "timeout": "连接超时",
+        "http 403": "拒绝访问 (403)", "http 429": "请求受限 (429)",
+        "unsupported-title": "不适合英文机翻", "URLError": "网络连接失败",
+        "paused": "本轮暂时跳过",
+    }.get(code, code)
+
+
+def probe_sources(proxy: str | None = None, timeout: float = 8.0) -> dict[str, dict]:
+    """Live tests never use library data or the provider cache."""
+    def check(source):
+        game = (GameInfo(570, "Dota 2", "Game") if source == "steam_china" else
+                GameInfo(1145360, "Hades", "Game") if source == "3dm" else
+                GameInfo(2358720, "Black Myth: Wukong", "Game"))
+        started = time.monotonic()
+        try:
+            result = PROVIDER_FUNCS[source](game, proxy, timeout)
+            code, candidate = _candidate_from_result(game, source, result)
+            title = candidate.name if candidate else ""
+            expected = {570: "刀塔", 1145360: "哈迪斯", 2358720: "黑神话悟空"}
+            if title and expected[game.appid] not in _title_key(title):
+                code = "low-quality"
+        except Exception as exc:
+            code, title = _error_code(exc), ""
+        return {"status": code, "name": title, "appid": game.appid,
+                "ms": round(1000 * (time.monotonic() - started))}
+    with ThreadPoolExecutor(max_workers=len(PROVIDER_FUNCS)) as pool:
+        return dict(zip(PROVIDER_FUNCS, pool.map(check, PROVIDER_FUNCS)))
+
+
+def format_probe(results: dict[str, dict]) -> str:
+    lines = []
+    for source, item in results.items():
+        name = item["name"] if item["status"] == "ok" else status_text(item["status"])
+        lines.append(f"{LABELS[source]}  ·  {name}  ·  {item['ms']} ms")
+    lines.append("SteamDB  ·  仅提供手动查询链接")
+    return "\n".join(lines)
+
+
+def _phase_results(pending, source, proxy, timeout, dictionary, should_stop):
+    """Bound in-flight requests and stop firing at a blocked service."""
+    def cancelled():
+        return should_stop is not None and should_stop()
+
+    def fetch(game):
+        try:
+            return fetch_source_candidate(game, source, proxy=proxy, timeout=timeout,
+                                          dictionary=dictionary, defer=True)
+        except Exception as exc:
+            return _error_code(exc), None
+
+    if source not in PROVIDER_FUNCS:
+        for game in pending:
+            if cancelled():
+                break
+            yield game.appid, *fetch(game)
+        return
+
+    uncached = []
+    for game in pending:
+        if cancelled():
+            return
+        if source == "mymemory" and not _machine_eligible(game.name):
+            yield game.appid, "unsupported-title", None
+            continue
+        cached = _cache_get(game.appid, "name", source)
+        if cached and (source not in ("3dm", "mymemory") or cached.get("query") == game.name):
+            yield game.appid, *_candidate_from_result(game, source, cached)
+        else:
+            uncached.append(game)
+    if not uncached:
+        return
+
+    if source == "steam_browse":
+        failures = 0
+        for start in range(0, len(uncached), BROWSE_BATCH):
+            if cancelled():
+                return
+            batch = uncached[start:start + BROWSE_BATCH]
+            try:
+                records = _browse_items([g.appid for g in batch], proxy, timeout)
+            except Exception as exc:
+                code = _error_code(exc)
+                for game in batch:
+                    yield game.appid, code, None
+                failures += 1
+                if failures >= 2 or code in ("http 403", "http 429"):
+                    break
+                continue
+            failures = 0
+            for game in batch:
+                result = records[game.appid]
+                _cache_put(game.appid, "name", source, result, defer=True)
+                yield game.appid, *_candidate_from_result(game, source, result)
+        return
+
+    workers = 4 if source == "xiaoheihe" else 2
+    consecutive = 0
+    queue = iter(uncached)
+    paused = False
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        jobs = {}
+        while not cancelled():
+            while not paused and len(jobs) < workers:
+                game = next(queue, None)
+                if game is None:
+                    break
+                jobs[pool.submit(fetch, game)] = game.appid
+            if not jobs:
+                break
+            done, _ = wait(jobs, return_when=FIRST_COMPLETED)
+            for future in done:
+                appid = jobs.pop(future)
+                code, candidate = future.result()
+                if code in {"timeout", "URLError", "bad-response", "unverified-page"} or code.startswith("http "):
+                    consecutive += 1
+                else:
+                    consecutive = 0
+                if code in ("http 403", "http 429") or consecutive >= 4:
+                    paused = True
+                yield appid, code, candidate
+
+
+def _protected_status(rec: dict) -> str | None:
+    if rec.get("skipped"):
+        return "skipped"
+    if rec.get("zh_name") and (rec.get("locked") or rec.get("source") == "manual"
+                               or rec.get("name_selected_by") == "manual"):
+        return "locked"
+    return None
 
 
 def translate_games_v2(
@@ -706,11 +878,8 @@ def translate_games_v2(
     eligible: list[GameInfo] = []
     for game in games:
         rec = state.get_app(game.appid)
-        if rec.get("skipped"):
-            status[game.appid] = "skipped"
-            continue
-        if rec.get("locked") and rec.get("zh_name") and not force:
-            status[game.appid] = "locked"
+        if protected := _protected_status(rec):
+            status[game.appid] = protected
             continue
         if rec.get("zh_name") and not force and str(rec.get("source") or "") not in ("", "original"):
             status[game.appid] = str(rec.get("source") or "existing")
@@ -753,52 +922,49 @@ def translate_games_v2(
         failures = 0
         completed = 0
 
-        def fetch_one(game: GameInfo) -> tuple[int, str, NameCandidate | None]:
-            if should_stop and should_stop():
-                return game.appid, "cancelled", None
-            code, candidate = fetch_source_candidate(
-                game, source, network=use_network, proxy=proxy,
-                timeout=timeout, dictionary=dictionary,
-            )
-            return game.appid, code, candidate
-
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            futures = {pool.submit(fetch_one, g): g for g in pending}
-            try:
-                for future in as_completed(futures):
-                    game = futures[future]
-                    try:
-                        appid, code, candidate = future.result()
-                    except Exception as exc:
-                        appid, code, candidate = game.appid, type(exc).__name__, None
-                    completed += 1
-                    if candidate is not None:
-                        results[appid] = candidate
-                    else:
-                        code_text = code or "no-result"
-                        errors_by_appid.setdefault(appid, []).append(f"{source}: {code_text}")
-                        if code_text not in ("no-result", "no-cjk", "network-disabled"):
-                            failures += 1
-                    if progress:
-                        progress(completed, len(pending), f"{label} {completed}/{len(pending)}")
-                    if log and (completed % 25 == 0 or completed == len(pending)):
-                        log(f"[{index}/{len(order)}] {label}：已处理 "
-                            f"{completed}/{len(pending)}，命中 {len(results)}")
-                    if should_stop and should_stop():
-                        interrupted = True
-                        for f in futures:
-                            f.cancel()
-                        break
-            finally:
-                for f in futures:
-                    f.cancel()
+        phase = _phase_results(pending, source, proxy, timeout, dictionary, should_stop)
+        processed = set()
+        try:
+            for appid, code, candidate in phase:
+                processed.add(appid)
+                completed += 1
+                if candidate is not None:
+                    results[appid] = candidate
+                else:
+                    errors_by_appid.setdefault(appid, []).append(f"{label}：{status_text(code)}")
+                    if code not in ("no-result", "no-cjk", "no-match", "low-quality", "unsupported-title"):
+                        failures += 1
+                if progress and (completed == len(pending) or completed % max(1, len(pending) // 200) == 0):
+                    progress(completed, len(pending), f"{label} {completed}/{len(pending)}")
+                if log and completed % 50 == 0:
+                    log(f"{label}：已处理 {completed}/{len(pending)}，命中 {len(results)}")
+                if should_stop and should_stop():
+                    interrupted = True
+                    break
+        finally:
+            phase.close()
+            _flush_cache()
+        if should_stop and should_stop():
+            interrupted = True
+        if not interrupted and completed < len(pending):
+            for game in pending:
+                if game.appid not in processed:
+                    errors_by_appid.setdefault(game.appid, []).append(f"{label}：本轮暂时跳过")
+            if log:
+                log(f"{label} 请求受限或连续出错，剩余 {len(pending) - completed} 个游戏转到下一来源")
 
         for game in pending:
+            # The user may have edited the title while the network request ran.
+            rec = state.get_app(game.appid)
+            if protected := _protected_status(rec):
+                status[game.appid] = protected
+                resolved.add(game.appid)
+                results.pop(game.appid, None)
+                continue
             candidate = results.get(game.appid)
             if candidate is None:
                 continue
-            rec = state.get_app(game.appid)
-            rec["zh_name"] = candidate.name
+            stage_name(rec, candidate.name)
             rec["source"] = candidate.source
             rec["detail"] = candidate.detail or LABELS.get(candidate.source, candidate.source)
             rec["source_url"] = candidate.url
@@ -814,7 +980,7 @@ def translate_games_v2(
         source_hits[source] = len(results)
         if log:
             log(f"[{index}/{len(order)}] {label}：完成，命中 {len(results)}，"
-                f"剩余 {len(pending) - len(results)}，失败 {failures}")
+                f"剩余 {len(eligible) - len(resolved)}，失败 {failures}")
         if dirty >= 20:
             state.save()
             dirty = 0
@@ -826,7 +992,13 @@ def translate_games_v2(
             if game.appid in resolved:
                 continue
             rec = state.get_app(game.appid)
-            rec["error"] = "所有来源均未找到中文名，请手动填写"
+            rec["error"] = ("所有来源均未找到可靠中文名，建议保留原名或手动填写"
+                            if not _machine_eligible(game.name) else "所有来源均未找到中文名，请手动填写")
+            if not rec.get("zh_name") and (hint := _offline_hint(game)):
+                previous = [c for c in rec.get("name_candidates") or []
+                            if isinstance(c, dict) and c.get("source") != "offline_hint"]
+                rec["name_candidates"] = [*previous, hint.as_dict()]
+                rec["error"] = "仅有离线直译，请核对后手动采用"
             rec["name_provider_errors"] = list(errors_by_appid.get(game.appid, []))
             status[game.appid] = "missing"
     state.save()
@@ -862,23 +1034,11 @@ def load_category_evidence(
                     str(item.get("status", "ok")),
                 ))
         return cached
-    # Best-effort: find the 3DM game page, then match known category names.
-    search_url = "https://so.3dmgame.com/?keyword=" + urllib.parse.quote(game.name)
-    try:
-        status, text = _text(search_url, proxy, timeout)
-    except Exception:
+    # Only follow a verified game URL, never an unrelated search hit.
+    _, candidate = fetch_source_candidate(game, "3dm", proxy=proxy, timeout=timeout)
+    if not candidate or not re.fullmatch(r"https://www\.3dmgame\.com/games/[a-z0-9_-]+/", candidate.url):
         return []
-    if status >= 400:
-        return []
-    page_url = ""
-    for m in re.finditer(r'<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>', text, re.I | re.S):
-        href = m.group(1)
-        label = translate.clean_text(re.sub(r"<[^>]+>", "", m.group(2)))
-        if "/games/" in href and CJK_RE.search(label):
-            page_url = href if not href.startswith("/") else "https://www.3dmgame.com" + href
-            break
-    if not page_url:
-        return []
+    page_url = candidate.url
     try:
         status, text = _text(page_url, proxy, timeout)
     except Exception:

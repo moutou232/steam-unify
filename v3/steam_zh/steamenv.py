@@ -129,6 +129,8 @@ def list_accounts(root: Path) -> list[str]:
 
 def detect_account(root: Path, override: str | None = None) -> str:
     if override:
+        if str(override) not in list_accounts(root):
+            raise SteamError("所选 Steam 账号在当前目录中不存在")
         return str(override)
     active = _reg_value(r"Software\Valve\Steam\ActiveProcess", "ActiveUser")
     try:
@@ -206,8 +208,6 @@ class SteamEnv:
             raise SteamError(f"找不到 {self.appinfo} 或分片缓存 {self.shard_dir}")
         if not self.localconfig.is_file():
             raise SteamError(f"找不到 {self.localconfig}")
-        if not self.namespace_file.is_file():
-            raise SteamError(f"找不到 {self.namespace_file}")
 
 
 def steam_pids() -> list[int]:
@@ -416,8 +416,8 @@ def active_language() -> str:
     return str(val or "")
 
 
-def backup_dir(base: Path) -> Path:
-    stamp = time.strftime("%Y%m%d-%H%M%S")
+def backup_dir(base: Path, prefix: str = "") -> Path:
+    stamp = prefix + time.strftime("%Y%m%d-%H%M%S")
     out = base / stamp
     suffix = 1
     while out.exists():

@@ -12,7 +12,7 @@ _MODEL: dict[str, Any] | None = None
 
 
 def model_path() -> Path:
-    return paths.data_dir() / "category_model.json"
+    return paths.data_file("category_model.json")
 
 
 def legacy_rules_path() -> Path:
@@ -25,7 +25,7 @@ def load_model(reload: bool = False) -> dict[str, Any]:
         return _MODEL
     try:
         data = json.loads(model_path().read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         data = {}
     if not isinstance(data, dict):
         data = {}
@@ -35,8 +35,11 @@ def load_model(reload: bool = False) -> dict[str, Any]:
         try:
             old = json.loads(legacy_rules_path().read_text(encoding="utf-8"))
             cats = old.get("categories") or []
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError, AttributeError):
             cats = []
+        if not cats:
+            data = json.loads((paths.resource_data_dir() / "category_model.json").read_text(encoding="utf-8"))
+            cats = data["categories"]
     data["categories"] = [str(c) for c in cats]
     data.setdefault("max_labels", 3)
     data.setdefault("thresholds", {"primary": 2.8, "label": 2.0, "secondary": 1.5})

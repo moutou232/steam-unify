@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import tkinter as tk
 import tkinter.font as tkfont
+from tkinter import ttk
 
 from . import ui_theme as T
+from . import ui_anim as motion
 
 
 def card(parent, *, padding: int = T.SPACE_4, bg: str = T.SURFACE):
     """A flat card with a hairline border and internal padding."""
-    outer = tk.Frame(parent, bg=bg, highlightthickness=1,
-                     highlightbackground=T.BORDER, bd=0)
+    outer = tk.Frame(parent, bg=bg, highlightthickness=1, highlightbackground=T.BORDER, bd=0)
     inner = tk.Frame(outer, bg=bg)
     inner.pack(fill="both", expand=True, padx=padding, pady=padding)
     outer.inner = inner  # type: ignore[attr-defined]
@@ -19,7 +20,7 @@ def card(parent, *, padding: int = T.SPACE_4, bg: str = T.SURFACE):
 
 
 class Toast(tk.Toplevel):
-    """Bottom-right transient notification with a soft slide/fade."""
+    """Fixed-position notification with a brief fade."""
 
     def __init__(self, app, text: str, kind: str = "success", duration: int = 2200):
         super().__init__(app.root)
@@ -30,39 +31,75 @@ class Toast(tk.Toplevel):
             self.attributes("-alpha", 0.0)
         except Exception:
             pass
-        color = {"success": T.SUCCESS, "error": T.DANGER,
-                 "warning": T.WARNING, "info": T.ACCENT}.get(kind, T.ACCENT)
+        color = {"success": T.SUCCESS, "error": T.DANGER, "warning": T.WARNING, "info": T.ACCENT}.get(
+            kind, T.ACCENT
+        )
         mark = {"success": "✓", "error": "!", "warning": "!", "info": "i"}.get(kind, "•")
-        frame = tk.Frame(self, bg=T.SURFACE_2, highlightthickness=1,
-                         highlightbackground=T.BORDER_2)
+        frame = tk.Frame(self, bg=T.SURFACE_2, highlightthickness=1, highlightbackground=T.BORDER_2)
         frame.pack(fill="both", expand=True)
-        tk.Label(frame, text=mark, bg=T.SURFACE_2, fg=color,
-                 font=(T.FONT, 12, "bold")).pack(side="left", padx=(12, 6), pady=10)
-        tk.Label(frame, text=text, bg=T.SURFACE_2, fg=T.TEXT,
-                 font=(T.FONT, 9), wraplength=360, justify="left").pack(
-            side="left", padx=(0, 14), pady=10)
+        tk.Label(frame, text=mark, bg=T.SURFACE_2, fg=color, font=(T.FONT, 12, "bold")).pack(
+            side="left", padx=(12, 6), pady=10
+        )
+        tk.Label(
+            frame,
+            text=text,
+            bg=T.SURFACE_2,
+            fg=T.TEXT,
+            font=(T.FONT, 9),
+            wraplength=360,
+            justify="left",
+        ).pack(side="left", padx=(0, 14), pady=10)
         self.update_idletasks()
         width = max(240, self.winfo_reqwidth())
         height = max(40, self.winfo_reqheight())
         root = app.root
         x = root.winfo_rootx() + root.winfo_width() - width - 24
         y = root.winfo_rooty() + root.winfo_height() - height - 56
-        self.geometry(f"{width}x{height}+{x}+{y + 18}")
-        self.after(10, lambda: self._animate(x, y, 0.0))
+        self.geometry(f"{width}x{height}+{x}+{y}")
+        self._fade = motion.Animator(self)
+        self._fade.animate(135, lambda t: self.attributes("-alpha", 0.96 * t))
         self.after(duration, self.destroy)
 
-    def _animate(self, x: int, y: int, alpha: float) -> None:
-        if not self.winfo_exists():
+
+class TaskProgress(ttk.Progressbar):
+    """Keep task state immediate and interpolate only the displayed value."""
+
+    def __init__(self, parent):
+        super().__init__(parent, mode="determinate", maximum=100, length=110)
+        self._motion = motion.Animator(self)
+        self._waiting = False
+        self._target = 0.0
+
+    def reset(self):
+        self._motion.cancel()
+        if self._waiting:
+            self.stop()
+        self._waiting = False
+        self._target = 0.0
+        self.configure(mode="determinate", maximum=100, value=0)
+
+    def report(self, current=0, total=0):
+        if not total:
+            if self._waiting:
+                return
+            self.reset()
+            self._waiting = True
+            self.configure(mode="indeterminate", value=50)
+            if motion.MOTION_MODE == "full":
+                self.start(25)
             return
-        alpha = min(0.96, alpha + 0.16)
-        try:
-            self.attributes("-alpha", alpha)
-            current_y = self.winfo_y()
-        except Exception:
+        target = 100 * motion.clamp(current / total)
+        if self._waiting:
+            self.reset()
+        if target == self._target:
             return
-        self.geometry(f"+{x}+{max(y, current_y - 3)}")
-        if alpha < 0.96:
-            self.after(16, lambda: self._animate(x, y, alpha))
+        start = float(self["value"])
+        # A new phase can restart at zero. Never rewind through the previous phase.
+        ms = 110 if target > self._target else 0
+        self._target = target
+        self._motion.animate(
+            ms, lambda t: self.configure(value=motion.lerp(start, target, t)), spatial=True
+        )
 
 
 class MotionButton(tk.Canvas):
@@ -75,13 +112,28 @@ class MotionButton(tk.Canvas):
         "danger": ("#40232a", "#5a2b34", "#351c22", T.DANGER),
     }
 
-    def __init__(self, parent, text: str, command=None, kind: str = "secondary",
-                 width: int | None = None, height: int = 34):
+    def __init__(
+        self,
+        parent,
+        text: str,
+        command=None,
+        kind: str = "secondary",
+        width: int | None = None,
+        height: int = 34,
+    ):
         self._font = tkfont.Font(family=T.FONT, size=9)
         if width is None:
             width = self._font.measure(text) + 28
-        super().__init__(parent, width=width, height=height, bg=parent.cget("bg"),
-                         highlightthickness=0, bd=0, cursor="hand2", takefocus=True)
+        super().__init__(
+            parent,
+            width=width,
+            height=height,
+            bg=parent.cget("bg"),
+            highlightthickness=0,
+            bd=0,
+            cursor="hand2",
+            takefocus=True,
+        )
         self._focus = False
         self._text = text
         self._command = command
@@ -90,8 +142,8 @@ class MotionButton(tk.Canvas):
         self._hover = 0.0
         self._pressed = False
         self._active = 0.0
-        self._anim = None
-        self._active_anim = None
+        self._hover_motion = motion.Animator(self)
+        self._active_motion = motion.Animator(self)
         self._width = width
         self._height = height
         self.bind("<Enter>", self._enter)
@@ -107,28 +159,13 @@ class MotionButton(tk.Canvas):
     def set_active(self, active: bool, duration: int = 180) -> None:
         """Animate the selected-tab highlight instead of swapping styles."""
         target = 1.0 if active else 0.0
-        if abs(self._active - target) < 0.01 and self._active_anim is None:
-            return
-        if self._active_anim:
-            try:
-                self.after_cancel(self._active_anim)
-            except Exception:
-                pass
         start = self._active
-        steps = max(1, int(duration / 16))
 
-        def step(i=0):
-            raw = min(1.0, i / steps)
-            eased = 1 - (1 - raw) ** 3
-            self._active = start + (target - start) * eased
+        def update(t):
+            self._active = motion.lerp(start, target, t)
             self._draw()
-            if i < steps:
-                self._active_anim = self.after(16, step, i + 1)
-            else:
-                self._active = target
-                self._active_anim = None
-                self._draw()
-        step()
+
+        self._active_motion.animate(duration, update)
 
     def configure(self, cnf=None, **kwargs):
         if cnf:
@@ -143,8 +180,11 @@ class MotionButton(tk.Canvas):
         if state is not None:
             self._state = str(state)
         if style is not None:
-            self._kind = "primary" if "Accent" in style or "Primary" in style else (
-                "ghost" if "Small" in style else "secondary")
+            self._kind = (
+                "primary"
+                if "Accent" in style or "Primary" in style
+                else ("ghost" if "Small" in style else "secondary")
+            )
         if kwargs:
             return super().configure(**kwargs)
         self._draw()
@@ -182,24 +222,13 @@ class MotionButton(tk.Canvas):
                 pass
 
     def _animate_hover(self, target: float):
-        if self._anim:
-            try:
-                self.after_cancel(self._anim)
-            except Exception:
-                pass
         start = self._hover
-        steps = 8
 
-        def step(i=0):
-            raw = min(1.0, i / steps)
-            eased = 1 - (1 - raw) ** 3
-            self._hover = start + (target - start) * eased
+        def update(t):
+            self._hover = motion.lerp(start, target, t)
             self._draw()
-            if i < steps:
-                self._anim = self.after(16, step, i + 1)
-            else:
-                self._anim = None
-        step()
+
+        self._hover_motion.animate(125, update)
 
     def _set_focus(self, value: bool):
         self._focus = value
@@ -223,24 +252,56 @@ class MotionButton(tk.Canvas):
             color = "#151d27"
             edge = color
             fg = T.DIM
-        self._round(1, 2 if self._pressed else 1, self._width - 1,
-                    self._height - 2 if self._pressed else self._height - 1,
-                    8, color, edge)
+        self._round(
+            1,
+            2 if self._pressed else 1,
+            self._width - 1,
+            self._height - 2 if self._pressed else self._height - 1,
+            8,
+            color,
+            edge,
+        )
         if self._active > 0:
             line = _lerp(color, "#a8ddff", max(0.0, min(1.0, self._active)))
-            self.create_line(10, self._height - 3, self._width - 10,
-                             self._height - 3, fill=line, width=2)
-        self.create_text(self._width / 2, self._height / 2 + (1 if self._pressed else 0),
-                         text=self._text, fill=fg,
-                         font=(T.FONT, 9, "bold" if self._kind == "primary" or self._active > 0.5 else "normal"))
+            self.create_line(
+                10, self._height - 3, self._width - 10, self._height - 3, fill=line, width=2
+            )
+        self.create_text(
+            self._width / 2,
+            self._height / 2 + (1 if self._pressed else 0),
+            text=self._text,
+            fill=fg,
+            font=(T.FONT, 9, "bold" if self._kind == "primary" or self._active > 0.5 else "normal"),
+        )
         if self._focus:
             self._round(0, 0, self._width, self._height, 9, "", T.ACCENT)
 
     def _round(self, x1, y1, x2, y2, r, fill, outline):
         points = [
-            x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r,
-            x2, y2 - r, x2, y2, x2 - r, y2, x1 + r, y2,
-            x1, y2, x1, y2 - r, x1, y1 + r, x1, y1,
+            x1 + r,
+            y1,
+            x2 - r,
+            y1,
+            x2,
+            y1,
+            x2,
+            y1 + r,
+            x2,
+            y2 - r,
+            x2,
+            y2,
+            x2 - r,
+            y2,
+            x1 + r,
+            y2,
+            x1,
+            y2,
+            x1,
+            y2 - r,
+            x1,
+            y1 + r,
+            x1,
+            y1,
         ]
         self.create_polygon(points, smooth=True, fill=fill, outline=outline, width=1)
 
@@ -248,21 +309,31 @@ class MotionButton(tk.Canvas):
 class RoundedSurface(tk.Frame):
     """A rounded card that hosts a normal Frame as its content."""
 
-    def __init__(self, parent, *, radius: int = 14, padding: int = 12,
-                 bg: str = T.SURFACE, border: str = T.BORDER,
-                 width: int | None = None, height: int | None = None):
-        outer_bg = T.BG
-        super().__init__(parent, bg=outer_bg, width=width or 1, height=height or 1,
-                         highlightthickness=0, bd=0)
+    def __init__(
+        self,
+        parent,
+        *,
+        radius: int = 14,
+        padding: int = 12,
+        bg: str = T.SURFACE,
+        border: str = T.BORDER,
+        width: int | None = None,
+        height: int | None = None,
+    ):
+        outer_bg = parent.cget("bg") if isinstance(parent, tk.Frame) else T.BG
+        super().__init__(
+            parent, bg=outer_bg, width=width or 1, height=height or 1, highlightthickness=0, bd=0
+        )
         self._radius = radius
         self._padding = padding
         self._bg = bg
         self._border = border
+        self._outline = border
+        self._motion = motion.Animator(self)
         self.canvas = tk.Canvas(self, bg=outer_bg, highlightthickness=0, bd=0)
         self.canvas.pack(fill="both", expand=True)
         self.inner = tk.Frame(self.canvas, bg=bg)
-        self._window = self.canvas.create_window(padding, padding, anchor="nw",
-                                                 window=self.inner)
+        self._window = self.canvas.create_window(padding, padding, anchor="nw", window=self.inner)
         self.canvas.bind("<Configure>", self._redraw)
         self.inner.bind("<Configure>", lambda _e: self._redraw())
 
@@ -277,36 +348,63 @@ class RoundedSurface(tk.Frame):
         self.canvas.event_generate("<Configure>")
         return w, h
 
+    def highlight(self):
+        """Reveal the new contents without resizing the card or its children."""
+        def tint(t):
+            self._outline = motion.lerp_color(T.PRIMARY_HOVER, self._border, t)
+            self.canvas.itemconfigure("rim", outline=self._outline)
+
+        if motion.duration(230):
+            tint(0)
+        self._motion.animate(230, tint)
+
     def _redraw(self, _event=None):
         self.canvas.delete("card")
         w = max(2, self.canvas.winfo_width())
         h = max(2, self.canvas.winfo_height())
         r = self._radius
         self._round(0, 2, w - 1, h - 1, r, "#090e14", "", "card")
-        self._round(1, 1, w - 2, h - 2, r, self._bg, self._border, "card")
+        self._round(1, 1, w - 2, h - 2, r, self._bg, self._outline, ("card", "rim"))
         p = self._padding
         self.canvas.coords(self._window, p, p)
-        self.canvas.itemconfigure(self._window, width=max(1, w - 2 * p),
-                                  height=max(1, h - 2 * p))
+        self.canvas.itemconfigure(self._window, width=max(1, w - 2 * p), height=max(1, h - 2 * p))
 
     def _round(self, x1, y1, x2, y2, r, fill, outline, tag):
         r = min(r, (x2 - x1) / 2, (y2 - y1) / 2)
         points = [
-            x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r,
-            x2, y2 - r, x2, y2, x2 - r, y2, x1 + r, y2,
-            x1, y2, x1, y2 - r, x1, y1 + r, x1, y1,
+            x1 + r,
+            y1,
+            x2 - r,
+            y1,
+            x2,
+            y1,
+            x2,
+            y1 + r,
+            x2,
+            y2 - r,
+            x2,
+            y2,
+            x2 - r,
+            y2,
+            x1 + r,
+            y2,
+            x1,
+            y2,
+            x1,
+            y2 - r,
+            x1,
+            y1 + r,
+            x1,
+            y1,
         ]
-        self.canvas.create_polygon(points, smooth=True, fill=fill,
-                                   outline=outline, width=1, tags=tag)
+        self.canvas.create_polygon(points, smooth=True, fill=fill, outline=outline, width=1, tags=tag)
 
 
 class RoundedField(RoundedSurface):
     """Fixed-size rounded shell for Entry/Combobox-like widgets."""
 
-    def __init__(self, parent, *, width=180, height=32, radius=8, padding=2,
-                 bg=T.SURFACE_2):
-        super().__init__(parent, width=width, height=height, radius=radius,
-                         padding=padding, bg=bg)
+    def __init__(self, parent, *, width=180, height=32, radius=8, padding=2, bg=T.SURFACE_2):
+        super().__init__(parent, width=width, height=height, radius=radius, padding=padding, bg=bg)
         self.pack_propagate(False)
         self.inner.configure(height=max(1, height - 2 * padding))
         self.inner.pack_propagate(False)
@@ -316,8 +414,7 @@ class TabBar(tk.Canvas):
     """Three workspace tabs with one independent sliding capsule."""
 
     def __init__(self, parent, items, command, height: int = 38):
-        super().__init__(parent, height=height, bg=T.BG, highlightthickness=0, bd=0,
-                         takefocus=True)
+        super().__init__(parent, height=height, bg=T.BG, highlightthickness=0, bd=0, takefocus=True)
         self._focus = False
         self.items = list(items)
         self.command = command
@@ -330,7 +427,7 @@ class TabBar(tk.Canvas):
         self._target_w = 0
         self._old_active = self._active
         self._text_mix = 1.0
-        self._anim = None
+        self._motion = motion.Animator(self)
         self.bind("<Button-1>", self._click)
         self.bind("<Configure>", self._layout)
         self.bind("<Left>", lambda _e: self._key_move(-1))
@@ -355,7 +452,7 @@ class TabBar(tk.Canvas):
         for key, label, x, w in pos:
             if key == self._active:
                 self._target_x, self._target_w = x, w
-                if self._anim is None:
+                if not self._motion.active:
                     self._x, self._tab_w = float(x), float(w)
         self.delete("all")
         self._draw()
@@ -378,7 +475,7 @@ class TabBar(tk.Canvas):
                 return
 
     def set_active(self, key: str, duration: int = 260):
-        if key == self._active and self._anim is None:
+        if key == self._active and not self._motion.active:
             return
         self._old_active = self._active
         self._active = key
@@ -392,40 +489,26 @@ class TabBar(tk.Canvas):
             self._x, self._tab_w = float(self._target_x), float(self._target_w)
             self._draw()
             return
-        if self._anim:
-            try:
-                self.after_cancel(self._anim)
-            except Exception:
-                pass
         sx, sw = self._x, self._tab_w
-        steps = max(1, int(duration / 16))
 
-        def step(i=0):
-            raw = min(1.0, i / steps)
-            eased = 1 - (1 - raw) ** 3
-            self._x = sx + (self._target_x - sx) * eased
-            self._tab_w = sw + (self._target_w - sw) * eased
-            self._text_mix = eased
+        def update(t):
+            self._x = motion.lerp(sx, self._target_x, t)
+            self._tab_w = motion.lerp(sw, self._target_w, t)
+            self._text_mix = t
             self._draw()
-            if i < steps:
-                self._anim = self.after(16, step, i + 1)
-            else:
-                self._anim = None
-                self._x, self._tab_w = float(self._target_x), float(self._target_w)
-                self._text_mix = 1.0
-                self._draw()
-        step()
+
+        self._motion.animate(duration, update, spatial=True)
 
     def _draw(self):
         self.delete("all")
         self.create_rectangle(0, 0, self._tab_width, self.winfo_height(), fill=T.BG, outline="")
         # capsule first, labels above it
         if self._tab_w > 0:
-            self._round(self._x, 4, self._x + self._tab_w, 34, 9,
-                        T.PRIMARY, T.ACCENT)
+            self._round(self._x, 4, self._x + self._tab_w, 34, 9, T.PRIMARY, T.ACCENT)
         if self._focus:
-            self._round(0, 0, sum(self._font.measure(l) + 40 for _, l in self.items),
-                        36, 9, "", T.ACCENT)
+            self._round(
+                0, 0, sum(self._font.measure(l) + 40 for _, l in self.items), 36, 9, "", T.ACCENT
+            )
         for key, label, x, w in self._positions():
             if key == self._active:
                 color = _lerp(T.MUTED, "#ffffff", self._text_mix)
@@ -434,14 +517,36 @@ class TabBar(tk.Canvas):
             else:
                 color = T.MUTED
             active = key == self._active and self._text_mix > 0.5
-            self.create_text(x + w / 2, 19, text=label, fill=color,
-                             font=(T.FONT, 10, "bold" if active else "normal"))
+            self.create_text(
+                x + w / 2, 19, text=label, fill=color, font=(T.FONT, 10, "bold" if active else "normal")
+            )
 
     def _round(self, x1, y1, x2, y2, r, fill, outline):
         points = [
-            x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r,
-            x2, y2 - r, x2, y2, x2 - r, y2, x1 + r, y2,
-            x1, y2, x1, y2 - r, x1, y1 + r, x1, y1,
+            x1 + r,
+            y1,
+            x2 - r,
+            y1,
+            x2,
+            y1,
+            x2,
+            y1 + r,
+            x2,
+            y2 - r,
+            x2,
+            y2,
+            x2 - r,
+            y2,
+            x1 + r,
+            y2,
+            x1,
+            y2,
+            x1,
+            y2 - r,
+            x1,
+            y1 + r,
+            x1,
+            y1,
         ]
         self.create_polygon(points, smooth=True, fill=fill, outline=outline, width=1)
 
@@ -492,7 +597,7 @@ class AnimatedPopup(tk.Toplevel):
         if y + self.full_h > sh - 8:
             y = max(8, anchor.winfo_rooty() - self.full_h - 4)
         self._x, self._y = x, y
-        self.geometry(f"{width}x1+{x}+{y}")
+        self.geometry(f"{width}x{self.full_h}+{x}+{y}")
         self.canvas = tk.Canvas(self, bg="#010203", highlightthickness=0, bd=0)
         self.canvas.pack(fill="both", expand=True)
         self._close_id = None
@@ -508,7 +613,7 @@ class AnimatedPopup(tk.Toplevel):
         self.canvas.bind("<Motion>", self._motion)
         self.bind("<MouseWheel>", self._on_wheel)
         try:
-            self.bind("<FocusOut>", lambda _e: self.after(60, self._check_focus))
+            self.bind("<FocusOut>", self._schedule_focus_check)
         except Exception:
             pass
         self._render()
@@ -520,26 +625,32 @@ class AnimatedPopup(tk.Toplevel):
 
     def _render(self):
         self.canvas.delete("all")
-        self._round(self.canvas, 1, 1, self.width - 1, self.full_h - 1, 12,
-                    T.SURFACE_2, T.BORDER_2, "panel")
+        self._round(
+            self.canvas, 1, 1, self.width - 1, self.full_h - 1, 12, T.SURFACE_2, T.BORDER_2, "panel"
+        )
         self.rows = []
         y = 4
         for item in self.items:
             if item is None:
-                self.canvas.create_line(8, y - self._scroll + 4,
-                                        self.width - 8, y - self._scroll + 4,
-                                        fill=T.BORDER)
+                self.canvas.create_line(
+                    8, y - self._scroll + 4, self.width - 8, y - self._scroll + 4, fill=T.BORDER
+                )
                 self.rows.append({"y": y, "h": self.sep_h, "item": None})
                 y += self.sep_h
                 continue
-            label, value, command = item
+            label, value, command = item[:3]
             disabled = bool(item[3]) if len(item) > 3 else False
             color = T.DIM if disabled else T.TEXT
-            self.canvas.create_text(14, y - self._scroll + self.row_h / 2,
-                                    text=label, fill=color, anchor="w",
-                                    font=(T.FONT, 9), tags="rowtext")
-            self.rows.append({"y": y, "h": self.row_h, "item": item,
-                              "disabled": disabled})
+            self.canvas.create_text(
+                14,
+                y - self._scroll + self.row_h / 2,
+                text=label,
+                fill=color,
+                anchor="w",
+                font=(T.FONT, 9),
+                tags="rowtext",
+            )
+            self.rows.append({"y": y, "h": self.row_h, "item": item, "disabled": disabled})
             y += self.row_h
         self._draw_scrollbar()
 
@@ -549,10 +660,20 @@ class AnimatedPopup(tk.Toplevel):
         span = self.full_h / self._content_h
         thumb_h = max(24, int(self.full_h * span))
         top = 4 + int((self.full_h - 8 - thumb_h) * (self._scroll / max(1, self._max_scroll())))
-        self.canvas.create_rectangle(self.width - 7, 4, self.width - 4,
-                                     self.full_h - 4, fill="#111923", outline="")
-        self._round(self.canvas, self.width - 8, top, self.width - 3,
-                    top + thumb_h, 2, "#465b70", "", "scrollthumb")
+        self.canvas.create_rectangle(
+            self.width - 7, 4, self.width - 4, self.full_h - 4, fill="#111923", outline=""
+        )
+        self._round(
+            self.canvas,
+            self.width - 8,
+            top,
+            self.width - 3,
+            top + thumb_h,
+            2,
+            "#465b70",
+            "",
+            "scrollthumb",
+        )
 
     def _row_at(self, y):
         for row in self.rows:
@@ -564,8 +685,7 @@ class AnimatedPopup(tk.Toplevel):
         if self._content_h <= self.full_h:
             return "break"
         direction = -1 if event.delta > 0 else 1
-        self._scroll = max(0, min(self._max_scroll(),
-                                  self._scroll + direction * self.row_h))
+        self._scroll = max(0, min(self._max_scroll(), self._scroll + direction * self.row_h))
         self._render()
         return "break"
 
@@ -582,20 +702,27 @@ class AnimatedPopup(tk.Toplevel):
         if row["y"] < self._scroll + 4:
             self._scroll = max(0, row["y"] - 4)
         elif row["y"] + row["h"] > self._scroll + self.full_h - 4:
-            self._scroll = min(self._max_scroll(),
-                               row["y"] + row["h"] - self.full_h + 4)
+            self._scroll = min(self._max_scroll(), row["y"] + row["h"] - self.full_h + 4)
         self._render()
         self.canvas.delete("keyfocus")
-        self._round(self.canvas, 6, row["y"] - self._scroll + 1,
-                    self.width - 10, row["y"] - self._scroll + row["h"] - 1,
-                    7, "", T.ACCENT, "keyfocus")
+        self._round(
+            self.canvas,
+            6,
+            row["y"] - self._scroll + 1,
+            self.width - 10,
+            row["y"] - self._scroll + row["h"] - 1,
+            7,
+            "",
+            T.ACCENT,
+            "keyfocus",
+        )
 
     def _pick_active(self):
         if 0 <= self._active_row < len(self.rows):
             self._pick_row(self.rows[self._active_row])
 
     def _pick_row(self, row):
-        if not row or not row.get("item") or row.get("disabled"):
+        if self._closed or not row or not row.get("item") or row.get("disabled"):
             return
         label, value, command = row["item"][:3]
         self.close()
@@ -610,8 +737,7 @@ class AnimatedPopup(tk.Toplevel):
         if not row or not row.get("item") or row.get("disabled"):
             return
         y, h = row["y"] - self._scroll, row["h"]
-        self._round(self.canvas, 6, y + 1, self.width - 6, y + h - 1,
-                    7, T.SURFACE_3, "", "hover")
+        self._round(self.canvas, 6, y + 1, self.width - 6, y + h - 1, 7, T.SURFACE_3, "", "hover")
         self.canvas.tag_raise("rowtext", "hover")
         self.canvas.tag_raise("scrollthumb", "hover")
 
@@ -619,20 +745,9 @@ class AnimatedPopup(tk.Toplevel):
         self._pick_row(self._row_at(event.y + self._scroll))
 
     def _animate_open(self):
-        start_h = 1
-        steps = 10
-
-        def step(i=0):
-            t = min(1.0, i / steps)
-            h = int(start_h + (self.full_h - start_h) * (1 - (1 - t) ** 3))
-            try:
-                self.geometry(f"{self.width}x{max(1, h)}+{self._x}+{self._y}")
-                self.attributes("-alpha", min(0.98, t * 0.98))
-            except Exception:
-                pass
-            if i < steps:
-                self.after(16, step, i + 1)
-        step()
+        # Fix the hit area before showing the popup. The anchor never moves.
+        self._fade = motion.Animator(self)
+        self._fade.animate(120, lambda t: self.attributes("-alpha", 0.98 * t))
 
     def _bind_outside(self):
         root = self.app.root
@@ -649,11 +764,8 @@ class AnimatedPopup(tk.Toplevel):
                 pass
             self.close()
 
-        def deactivate(_event=None):
-            self.after(60, self._check_focus)
-
-        for seq, func in (("<Button-1>", outside), ("<FocusOut>", deactivate),
-                          ("<Unmap>", deactivate)):
+        for seq, func in (("<Button-1>", outside), ("<FocusOut>", self._schedule_focus_check),
+                          ("<Unmap>", self._schedule_focus_check)):
             try:
                 fid = root.bind(seq, func, add="+")
                 if fid:
@@ -661,7 +773,12 @@ class AnimatedPopup(tk.Toplevel):
             except Exception:
                 pass
 
+    def _schedule_focus_check(self, _event=None):
+        if not self._closed and self._close_id is None:
+            self._close_id = self.after(60, self._check_focus)
+
     def _check_focus(self):
+        self._close_id = None
         if self._closed or not self.winfo_exists():
             return
         try:
@@ -685,44 +802,56 @@ class AnimatedPopup(tk.Toplevel):
             except Exception:
                 pass
         self._bindings.clear()
-        start_h = self.winfo_height()
-        steps = 7
-
-        def step(i=0):
-            t = min(1.0, i / steps)
-            h = int(start_h * (1 - t))
-            try:
-                self.geometry(f"{self.width}x{max(1, h)}+{self._x}+{self._y}")
-                self.attributes("-alpha", 0.98 * (1 - t))
-            except Exception:
-                pass
-            if i < steps:
-                self.after(16, step, i + 1)
-            else:
-                try:
-                    self.destroy()
-                except Exception:
-                    pass
-        step()
+        if self._close_id is not None:
+            self.after_cancel(self._close_id)
+            self._close_id = None
+        self._fade.cancel()
+        self.destroy()
 
     @staticmethod
     def _round(canvas, x1, y1, x2, y2, r, fill, outline, tag):
         points = [
-            x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r,
-            x2, y2 - r, x2, y2, x2 - r, y2, x1 + r, y2,
-            x1, y2, x1, y2 - r, x1, y1 + r, x1, y1,
+            x1 + r,
+            y1,
+            x2 - r,
+            y1,
+            x2,
+            y1,
+            x2,
+            y1 + r,
+            x2,
+            y2 - r,
+            x2,
+            y2,
+            x2 - r,
+            y2,
+            x1 + r,
+            y2,
+            x1,
+            y2,
+            x1,
+            y2 - r,
+            x1,
+            y1 + r,
+            x1,
+            y1,
         ]
-        canvas.create_polygon(points, smooth=True, fill=fill, outline=outline,
-                              width=1, tags=tag)
+        canvas.create_polygon(points, smooth=True, fill=fill, outline=outline, width=1, tags=tag)
 
 
 class AnimatedSelect(tk.Canvas):
     """A rounded combobox replacement with an animated popup."""
 
-    def __init__(self, parent, variable: tk.StringVar, values, command=None,
-                 width: int = 150):
-        super().__init__(parent, width=width, height=32, bg=T.BG,
-                         highlightthickness=0, bd=0, cursor="hand2")
+    def __init__(self, parent, variable: tk.StringVar, values, command=None, width: int = 150):
+        super().__init__(
+            parent,
+            width=width,
+            height=34,
+            bg=parent.cget("bg"),
+            highlightthickness=0,
+            bd=0,
+            cursor="hand2",
+        )
         self.variable = variable
         self.values = list(values)
         self.command = command
@@ -756,17 +885,29 @@ class AnimatedSelect(tk.Canvas):
     def _draw(self):
         self.delete("all")
         fill = T.SURFACE_3 if self._hover else T.SURFACE_2
-        self._round(1, 1, self._tab_w - 1, 31, 8, fill, T.BORDER_2)
-        self.create_text(10, 16, text=str(self.variable.get()), anchor="w",
-                         fill=T.TEXT, font=(T.FONT, 9))
-        self.create_text(self._tab_w - 13, 16, text="⌄", fill=T.MUTED,
-                         font=(T.FONT, 11))
+        self._round(1, 1, self._tab_w - 1, 33, 8, fill, T.BORDER_2)
+        title = str(self.variable.get())
+        if title == "全部":
+            title = "全部状态"
+        font = tkfont.Font(family=T.FONT, size=-13)
+        shown = title[:24]
+        while shown and font.measure(shown) > self._tab_w - 43:
+            shown = shown[:-1]
+        self.create_text(
+            11,
+            16,
+            text=shown + ("…" if shown != title else ""),
+            anchor="w",
+            fill=T.TEXT,
+            font=(T.FONT, -13),
+        )
+        x = self._tab_w - 16
+        self.create_line(x - 4, 15, x, 19, x + 4, 15, fill=T.MUTED, width=1.5)
 
     def _open(self, _event=None):
         app = self._app
         items = [(v, v, None) for v in self.values]
-        popup = AnimatedPopup(app, self, items, on_pick=self._pick,
-                              width=max(140, self._tab_w))
+        popup = AnimatedPopup(app, self, items, on_pick=self._pick, width=max(140, self._tab_w))
         self._popup = popup
 
     def _pick(self, value):
@@ -776,9 +917,30 @@ class AnimatedSelect(tk.Canvas):
 
     def _round(self, x1, y1, x2, y2, r, fill, outline):
         points = [
-            x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r,
-            x2, y2 - r, x2, y2, x2 - r, y2, x1 + r, y2,
-            x1, y2, x1, y2 - r, x1, y1 + r, x1, y1,
+            x1 + r,
+            y1,
+            x2 - r,
+            y1,
+            x2,
+            y1,
+            x2,
+            y1 + r,
+            x2,
+            y2 - r,
+            x2,
+            y2,
+            x2 - r,
+            y2,
+            x1 + r,
+            y2,
+            x1,
+            y2,
+            x1,
+            y2 - r,
+            x1,
+            y1 + r,
+            x1,
+            y1,
         ]
         self.create_polygon(points, smooth=True, fill=fill, outline=outline, width=1)
 
@@ -787,8 +949,9 @@ class AnimatedMenuButton(tk.Canvas):
     """Rounded menu button with animated popup."""
 
     def __init__(self, parent, text: str, items, width: int = 116):
-        super().__init__(parent, width=width, height=34, bg=T.BG,
-                         highlightthickness=0, bd=0, cursor="hand2")
+        super().__init__(
+            parent, width=width, height=34, bg=T.BG, highlightthickness=0, bd=0, cursor="hand2"
+        )
         self.text = text
         self.items = items
         self._app = parent.winfo_toplevel()
@@ -807,21 +970,39 @@ class AnimatedMenuButton(tk.Canvas):
         self.delete("all")
         fill = T.SURFACE_3 if self._hover else T.SURFACE_2
         self._round(1, 1, self._tab_w - 1, 33, 8, fill, T.BORDER_2)
-        self.create_text(10, 17, text=self.text, anchor="w", fill=T.TEXT,
-                         font=(T.FONT, 9))
-        self.create_text(self._tab_w - 13, 17, text="⌄", fill=T.MUTED,
-                         font=(T.FONT, 11))
+        self.create_text(10, 17, text=self.text, anchor="w", fill=T.TEXT, font=(T.FONT, 9))
+        self.create_text(self._tab_w - 13, 17, text="⌄", fill=T.MUTED, font=(T.FONT, 11))
 
     def _open(self, _event=None):
-        popup = AnimatedPopup(self._app, self, self.items,
-                              width=max(190, self._tab_w))
+        popup = AnimatedPopup(self._app, self, self.items, width=max(190, self._tab_w))
         self._popup = popup
 
     def _round(self, x1, y1, x2, y2, r, fill, outline):
         points = [
-            x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r,
-            x2, y2 - r, x2, y2, x2 - r, y2, x1 + r, y2,
-            x1, y2, x1, y2 - r, x1, y1 + r, x1, y1,
+            x1 + r,
+            y1,
+            x2 - r,
+            y1,
+            x2,
+            y1,
+            x2,
+            y1 + r,
+            x2,
+            y2 - r,
+            x2,
+            y2,
+            x2 - r,
+            y2,
+            x1 + r,
+            y2,
+            x1,
+            y2,
+            x1,
+            y2 - r,
+            x1,
+            y1 + r,
+            x1,
+            y1,
         ]
         self.create_polygon(points, smooth=True, fill=fill, outline=outline, width=1)
 
@@ -829,16 +1010,26 @@ class AnimatedMenuButton(tk.Canvas):
 class ToggleSwitch(tk.Canvas):
     """Small animated on/off switch bound to a BooleanVar."""
 
-    def __init__(self, parent, variable: tk.BooleanVar, command=None,
-                 width: int = 40, height: int = 22):
-        super().__init__(parent, width=width, height=height, bg=T.BG,
-                         highlightthickness=0, bd=0, cursor="hand2")
+    def __init__(
+        self, parent, variable: tk.BooleanVar, command=None, width: int = 40, height: int = 22
+    ):
+        super().__init__(
+            parent,
+            width=width,
+            height=height,
+            bg=parent.cget("bg"),
+            highlightthickness=0,
+            bd=0,
+            cursor="hand2",
+            takefocus=True,
+        )
+        self.bind("<space>", self._toggle)
         self.variable = variable
         self.command = command
         self._sw = width
         self._sh = height
         self._t = 1.0 if variable.get() else 0.0
-        self._anim = None
+        self._motion = motion.Animator(self)
         self.bind("<Button-1>", self._toggle)
         try:
             self.variable.trace_add("write", lambda *_: self._sync())
@@ -857,26 +1048,12 @@ class ToggleSwitch(tk.Canvas):
     def _sync(self):
         target = 1.0 if self.variable.get() else 0.0
         start = self._t
-        self._animate(start, target)
 
-    def _animate(self, start: float, target: float):
-        if self._anim:
-            try:
-                self.after_cancel(self._anim)
-            except Exception:
-                pass
-        steps = 10
-
-        def step(i=0):
-            raw = min(1.0, i / steps)
-            eased = 1 - (1 - raw) ** 3
-            self._t = start + (target - start) * eased
+        def update(t):
+            self._t = motion.lerp(start, target, t)
             self._draw()
-            if i < steps:
-                self._anim = self.after(16, step, i + 1)
-            else:
-                self._anim = None
-        step()
+
+        self._motion.animate(145, update, spatial=True)
 
     def _draw(self):
         self.delete("all")
@@ -891,9 +1068,30 @@ class ToggleSwitch(tk.Canvas):
     def _round(self, x1, y1, x2, y2, r, fill, outline):
         r = min(r, (x2 - x1) / 2, (y2 - y1) / 2)
         points = [
-            x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r,
-            x2, y2 - r, x2, y2, x2 - r, y2, x1 + r, y2,
-            x1, y2, x1, y2 - r, x1, y1 + r, x1, y1,
+            x1 + r,
+            y1,
+            x2 - r,
+            y1,
+            x2,
+            y1,
+            x2,
+            y1 + r,
+            x2,
+            y2 - r,
+            x2,
+            y2,
+            x2 - r,
+            y2,
+            x1 + r,
+            y2,
+            x1,
+            y2,
+            x1,
+            y2 - r,
+            x1,
+            y1 + r,
+            x1,
+            y1,
         ]
         self.create_polygon(points, smooth=True, fill=fill, outline=outline, width=1)
 
@@ -901,13 +1099,16 @@ class ToggleSwitch(tk.Canvas):
 def _lerp(a: str, b: str, t: float) -> str:
     def rgb(value: str):
         value = value.lstrip("#")
-        return tuple(int(value[i:i + 2], 16) for i in (0, 2, 4))
+        return tuple(int(value[i : i + 2], 16) for i in (0, 2, 4))
+
     ar, ag, ab = rgb(a)
     br, bg, bb = rgb(b)
     t = max(0.0, min(1.0, t))
-    return "#%02x%02x%02x" % (round(ar + (br - ar) * t),
-                              round(ag + (bg - ag) * t),
-                              round(ab + (bb - ab) * t))
+    return "#%02x%02x%02x" % (
+        round(ar + (br - ar) * t),
+        round(ag + (bg - ag) * t),
+        round(ab + (bb - ab) * t),
+    )
 
 
 def toast(app, text: str, kind: str = "success") -> None:

@@ -10,7 +10,7 @@ class ProviderTests(unittest.TestCase):
     def test_english_game_with_official_chinese(self):
         g = GameInfo(413150, "Stardew Valley", "game",
                      localized={"schinese": "星露谷物语"})
-        got = fetch_name_candidates(g, network=False)
+        got = fetch_name_candidates(g, network=False, priority_order=["steam_official"])
         self.assertTrue(got.candidates)
         self.assertEqual(got.selected.source, "steam_official")
         self.assertEqual(got.selected.name, "星露谷物语")

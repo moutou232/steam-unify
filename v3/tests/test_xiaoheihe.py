@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -13,45 +12,35 @@ def game(appid=1145360, name="Hades"):
 
 
 class XiaoheiheFetchTests(unittest.TestCase):
-    def test_detail_json_name(self):
-        payload = json.dumps({"status": "ok", "result": {"name": "哈迪斯"}})
-        with mock.patch.object(providers, "_text", return_value=(200, payload)) as text:
+    def test_direct_share_no_failed_detail_request(self):
+        page = "<title>\n 哈迪斯\n </title>heybox://opengame?appid=1145360&game_type=pc"
+        with mock.patch.object(providers, "_text", return_value=(200, page)) as text:
             result = providers._fetch_xiaoheihe(game(), None, 5.0)
         self.assertEqual(result["status"], "ok")
         self.assertEqual(result["candidate"]["name"], "哈迪斯")
-        self.assertIn("get_game_detail", text.call_args.args[0])
-        self.assertIn("appid=1145360", text.call_args.args[0])
-        self.assertIn("_time=", text.call_args.args[0])
+        text.assert_called_once_with(
+            "https://api.xiaoheihe.cn/game/get_game_detail_share/?steam_appid=1145360", None, 5.0)
 
-    def test_topic_detail_fallback_name(self):
-        payload = json.dumps({
-            "status": "ok",
-            "result": {"topic_detail": {"name": "哈迪斯"}},
-        })
-        with mock.patch.object(providers, "_text", return_value=(200, payload)):
+    def test_wrong_game_never_accepted(self):
+        page = "<title>哈迪斯2</title>heybox://opengame?appid=1145350&game_type=pc"
+        with mock.patch.object(providers, "_text", return_value=(200, page)):
+            result = providers._fetch_xiaoheihe(game(), None, 5.0)
+        self.assertEqual(result["status"], "wrong-appid")
+        self.assertIsNone(result["candidate"])
+
+    def test_share_page_og_fallback(self):
+        page = ('<meta content="哈迪斯 - 小黑盒" property="og:title">'
+                'heybox://opengame?appid=1145360&game_type=pc')
+        with mock.patch.object(providers, "_text", return_value=(200, page)):
             result = providers._fetch_xiaoheihe(game(), None, 5.0)
         self.assertEqual(result["candidate"]["name"], "哈迪斯")
-
-    def test_share_page_title_fallback(self):
-        responses = [
-            (200, '{"status":"failed","result":{}}'),
-            (200, "<html><head><title>哈迪斯</title></head></html>"),
-        ]
-        with mock.patch.object(providers, "_text", side_effect=responses):
-            result = providers._fetch_xiaoheihe(game(), None, 5.0)
-        self.assertEqual(result["status"], "ok")
-        self.assertEqual(result["candidate"]["name"], "哈迪斯")
-        self.assertIn("get_game_detail_share", result["url"])
 
     def test_english_only_is_not_a_candidate(self):
-        payload = json.dumps({"status": "ok", "result": {"name": "Hades"}})
-        with mock.patch.object(providers, "_text", side_effect=[
-            (200, payload),
-            (200, "<title>Hades</title>"),
-        ]):
+        page = "<title>Hades</title>heybox://opengame?appid=1145360&game_type=pc"
+        with mock.patch.object(providers, "_text", return_value=(200, page)):
             result = providers._fetch_xiaoheihe(game(), None, 5.0)
         self.assertIsNone(result["candidate"])
-        self.assertIn(result["status"], ("no-cjk", "no-result"))
+        self.assertEqual(result["status"], "no-cjk")
 
     def test_old_failed_cache_is_ignored(self):
         old = providers._MEMORY_CACHE
@@ -66,8 +55,8 @@ class XiaoheiheFetchTests(unittest.TestCase):
         finally:
             providers._MEMORY_CACHE = old
 
-    def test_default_source_order_puts_xiaoheihe_first(self):
-        self.assertEqual(providers.DEFAULT_SOURCE_ORDER[0], "xiaoheihe")
+    def test_community_before_single_game_store(self):
+        self.assertLess(providers.DEFAULT_SOURCE_ORDER.index("xiaoheihe"), providers.DEFAULT_SOURCE_ORDER.index("steam_store"))
         items = [
             providers.NameCandidate("steam_store", "商店名", 0.92),
             providers.NameCandidate("xiaoheihe", "黑盒名", 0.90),
